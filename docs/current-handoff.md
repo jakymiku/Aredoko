@@ -3,9 +3,9 @@
 **唯一の正本**。古い完了報告・計画の「次の作業」よりこの文書を優先する。
 
 ## 現行HEAD・最新候補/予備
-- GitHub の `main` は Windows 製品版の現行ソース（ローカル `main` に PR #7・Windows 20項目修正・AI索引高速化・検索維持/複数種類/64MP・今回のスキップ理由永続化/ログ表示+容量上限/設定画面AI統合をコミット済み、まだ `origin/main` へ未プッシュ）。
-- 最新ローカル公開候補は **Build 72（`v0.1.4-alpha` 予定）** `dist/portable-managed-20261128-72`（`source_revision: 3ce410c2a74e06ecdba7192f63689983b1ca217b`、Windows x64 ZIP `217,175,168` bytes、SHA-256 `5e208f1b2e86cd954b76db23373d37219999cecea980dc1b17e1023bfae67dbd`）。`Aredoko.WinUI` Portable（`frontend-product72`）＋最新バックエンドで梱包し、`Aredoko.exe --self-test`（`0`）・`verify_release`（537 ファイル、`507,675,162` bytes）・`preflight.json`・ZIP `testzip()` 照合（539 エントリ）に合格（状態 `staging-only`）。`v0.1.4-alpha` 添付用一式は `dist/github-release-build72`（9ファイル）に配置済み。
-- ローカル直前控えは **Build 71**（`dist/portable-managed-20261128-71`）および **Build 69**（`dist/portable-managed-20261128-69`、ユーザー実データ確認用として保全）、公開済み予備は **Build 67（`v0.1.3-alpha`）**（`dist/portable-managed-20261128-67` / `dist/github-release-build67`）。
+- GitHub の `main`（`origin/main` 同期済み）は Windows 製品版の現行ソース（PR #7・Windows 20項目修正・AI索引高速化・検索維持/複数種類/64MP・スキップ理由永続化/ログ表示+容量上限/設定画面AI統合を反映済み）。
+- 最新公開ビルドは **Build 72（`v0.1.4-alpha` プレリリース公開済み：`https://github.com/jakymiku/Aredoko/releases/tag/v0.1.4-alpha`）** `dist/portable-managed-20261128-72`（`source_revision: 3ce410c2a74e06ecdba7192f63689983b1ca217b`、Windows x64 ZIP `217,175,168` bytes、SHA-256 `5e208f1b2e86cd954b76db23373d37219999cecea980dc1b17e1023bfae67dbd`）。`Aredoko.WinUI` Portable（`frontend-product72`）＋最新バックエンドで梱包し、`Aredoko.exe --self-test`（`0`）・`verify_release`（537 ファイル、`507,675,162` bytes）・`preflight.json`・ZIP `testzip()` 照合（539 エントリ）・GitHub アセット 9 件アップロード完了。一式控えは `dist/github-release-build72`。
+- ローカル直前控えは **Build 71**（`dist/portable-managed-20261128-71`）および **Build 69**（`dist/portable-managed-20261128-69`）、前回公開版は **Build 67（`v0.1.3-alpha`）**（`dist/portable-managed-20261128-67` / `dist/github-release-build67`）。
 
 ## 最近確認した変更・利用者にできること
 - **「すべて」タブ統合表示＋全作成済み時の不要スキップボタン解消（`3ce410c`・Build 72）**:
@@ -22,4 +22,4 @@
 - Build 72 の分離 `--startup-check`（ポート `8769` の既存ユーザープロセス保護のため未実行）・新統合設定画面（「すべて」での全項目表示・スキップ詳細・ログ管理）の実機動作確認。RTX 30 系・別 PC・英語切替・Sandbox（SAC 有効環境）・VC++ 未導入ゲスト。P6-3 `cp313-cu128` 供給元レビュー・`TRUSTED_CATALOGS` 登録。専用 OCR 保留。
 
 ## 次の1件（P6 / UI）
-- **Build 72（`dist/portable-managed-20261128-72`）の実機動作確認、および承認後の `main` プッシュ ＋ `v0.1.4-alpha` GitHub リリース公開**。
+- **`v0.1.4-alpha`（Build 72）の実環境での利用確認と、P6-3 `cp313-cu128` 供給元レビュー・別 PC / RTX 30 系 / Windows Sandbox 検証の継続**。
