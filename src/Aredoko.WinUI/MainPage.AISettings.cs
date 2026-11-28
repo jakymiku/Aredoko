@@ -400,6 +400,13 @@ public sealed partial class MainPage
         if(!disposed&&settingsHubOpen)_ = LoadSettingsStatusAsync();
     }
 
+    private void ScrollInlineAISettingsTo(string? scrollTarget)
+    {
+        if(scrollTarget=="media"&&inlineJobsCard is not null)DispatcherQueue.TryEnqueue(()=>inlineJobsCard.StartBringIntoView());
+        else if(scrollTarget=="skipped"&&inlineSkipCard is not null)DispatcherQueue.TryEnqueue(()=>inlineSkipCard.StartBringIntoView());
+        else if(scrollTarget=="details"&&SettingsAIDetailsHost is not null)DispatcherQueue.TryEnqueue(()=>SettingsAIDetailsHost.StartBringIntoView());
+    }
+
     private async Task ActivateInlineAISettingsAsync(string? scrollTarget=null)
     {
         EnsureInlineAISettingsBuilt();
@@ -410,16 +417,14 @@ public sealed partial class MainPage
         {
             inlineAiTimer=DispatcherQueue.CreateTimer();
             inlineAiTimer.Interval=TimeSpan.FromSeconds(1);
-            inlineAiTimer.Tick+=async(_,_)=>{if(!disposed&&settingsHubOpen&&currentSettingsCategory=="ai")await RefreshInlineStatusAsync();};
+            inlineAiTimer.Tick+=async(_,_)=>{if(!disposed&&settingsHubOpen&&currentSettingsCategory is "all" or "ai")await RefreshInlineStatusAsync();};
         }
         if(!inlineAiTimer.IsRunning)inlineAiTimer.Start();
         await Task.WhenAll(RefreshInlineProfilesAsync(),RefreshInlineResourceAsync(),RefreshInlineStatusAsync(force:true),RefreshSkippedReportAsync());
         if(inlineAudioPrep is not null)_ = inlineAudioPrep.StartObservingAsync();
         if(inlineVideoPrep is not null)_ = inlineVideoPrep.StartObservingAsync();
         if(inlineVideoAudioPrep is not null)_ = inlineVideoAudioPrep.StartObservingAsync();
-        if(scrollTarget=="media"&&inlineJobsCard is not null)DispatcherQueue.TryEnqueue(()=>inlineJobsCard.StartBringIntoView());
-        else if(scrollTarget=="skipped"&&inlineSkipCard is not null)DispatcherQueue.TryEnqueue(()=>inlineSkipCard.StartBringIntoView());
-        else if(scrollTarget=="details"&&SettingsAIDetailsHost is not null)DispatcherQueue.TryEnqueue(()=>SettingsAIDetailsHost.StartBringIntoView());
+        ScrollInlineAISettingsTo(scrollTarget);
     }
 
     private async Task RefreshInlineProfilesAsync()
@@ -493,7 +498,7 @@ public sealed partial class MainPage
 
     private async Task RefreshInlineStatusAsync(bool force=false)
     {
-        if(disposed||!settingsHubOpen||currentSettingsCategory!="ai"||(!force&&inlinePolling))return;
+        if(disposed||!settingsHubOpen||currentSettingsCategory is not ("all" or "ai")||(!force&&inlinePolling))return;
         if(inlineJobStatus is null||inlineStatusDetailText is null||inlineStatusDetailExpander is null||inlineAutoTuneSummary is null||inlineReleaseBtn is null||inlineCancelBtn is null)return;
         var gen=++inlineRefreshGen;
         inlinePolling=true;
@@ -667,7 +672,7 @@ public sealed partial class MainPage
         {
             await api.PostAsync("api/library/ai/skipped/clear",string.IsNullOrEmpty(reasonCode)?new JsonObject():new JsonObject{["reason_code"]=reasonCode});
             await StartScopedAIIndexAsync();
-            if(settingsHubOpen&&currentSettingsCategory=="ai")
+            if(settingsHubOpen&&currentSettingsCategory is "all" or "ai")
             {
                 await RefreshInlineStatusAsync(force:true);
                 await RefreshSkippedReportAsync();

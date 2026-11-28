@@ -58,13 +58,13 @@ public sealed partial class MainPage
         if(SettingsCatAIButton is not null)SettingsCatAIButton.Style=category=="ai"?selected:unselected;
         if(SettingsCatMaintenanceButton is not null)SettingsCatMaintenanceButton.Style=category=="maintenance"?selected:unselected;
         if(SettingsSectionAI is not null)SettingsSectionAI.Visibility=category is "all" or "ai"?Visibility.Visible:Visibility.Collapsed;
-        if(SettingsSectionAIDetails is not null)SettingsSectionAIDetails.Visibility=category=="ai"?Visibility.Visible:Visibility.Collapsed;
+        if(SettingsSectionAIDetails is not null)SettingsSectionAIDetails.Visibility=category is "all" or "ai"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionGeneral is not null)SettingsSectionGeneral.Visibility=category is "all" or "general"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionLibrary is not null)SettingsSectionLibrary.Visibility=category is "all" or "library"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionMaintenance is not null)SettingsSectionMaintenance.Visibility=category is "all" or "maintenance"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsAIIndexButton is not null)
-            SettingsAIIndexButton.Content=category=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
-        if(category=="ai")_ = ActivateInlineAISettingsAsync(aiScrollTarget);
+            SettingsAIIndexButton.Content=AppText.L("詳細項目へ移動","Jump to AI details");
+        if(category is "all" or "ai")_ = ActivateInlineAISettingsAsync(aiScrollTarget);
         else DeactivateInlineAISettings();
         if(category is "all" or "maintenance")_ = LoadLogViewerAsync();
         if(aiScrollTarget is null)SettingsScroll?.ChangeView(null,0,null,true);
@@ -252,7 +252,7 @@ public sealed partial class MainPage
             var hasUnindexed=remainingItems>=0
                 ? (remainingItems>0||lastAiBookPagesRemaining>0)
                 : (state is "cancelled" or "interrupted" or "failed" or "partial" or "idle");
-            var hasSkipped=lastAiCovSkipped>0||lastAiBookPagesSkipped>0||(state=="complete"&&skipped>0);
+            var hasSkipped=lastAiCovTarget is int?(lastAiCovSkipped>0||lastAiBookPagesSkipped>0):(state=="complete"&&skipped>0);
             if(lastAiScopeInvalid)
             {
                 SettingsAIStep3Status.Text=AppText.L("対象範囲の要確認","Scope needs attention");
@@ -293,7 +293,7 @@ public sealed partial class MainPage
             }
             if(SettingsAIIndexButton is not null)
             {
-                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
+                SettingsAIIndexButton.Content=AppText.L("詳細項目へ移動","Jump to AI details");
                 SettingsAIIndexButton.Style=(SettingsAIBuildButton?.Visibility==Visibility.Visible||running)?defaultButton:accent;
             }
             if(SettingsAIStatusArt is not null)
@@ -322,7 +322,7 @@ public sealed partial class MainPage
             if(SettingsAISkipRetryButton is not null)SettingsAISkipRetryButton.Visibility=Visibility.Collapsed;
             if(SettingsAIIndexButton is not null)
             {
-                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
+                SettingsAIIndexButton.Content=AppText.L("詳細項目へ移動","Jump to AI details");
                 SettingsAIIndexButton.Style=defaultButton;
             }
             if(SettingsAIStatusArt is not null)
@@ -656,8 +656,8 @@ public sealed partial class MainPage
         {
             MainViewTitle.Text=AppText.L("設定","Settings");
             if(SettingsAIIndexButton is not null)
-                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
-            if(currentSettingsCategory=="ai")_ = ActivateInlineAISettingsAsync();
+                SettingsAIIndexButton.Content=AppText.L("詳細項目へ移動","Jump to AI details");
+            if(currentSettingsCategory is "all" or "ai")_ = ActivateInlineAISettingsAsync();
             else if(inlineAiBuilt)DisposeInlineAISettings();
             if(currentSettingsCategory is "all" or "maintenance")_ = LoadLogViewerAsync();
         }
@@ -713,7 +713,7 @@ public sealed partial class MainPage
     {
         if(sender is Button {Tag:string cat})
         {
-            if(cat!="ai"&&currentSettingsCategory=="ai"&&!await ConfirmDiscardInlineAISettingsAsync())return;
+            if(cat is not ("all" or "ai")&&currentSettingsCategory is ("all" or "ai")&&!await ConfirmDiscardInlineAISettingsAsync())return;
             SetSettingsCategory(cat);
         }
     }
@@ -769,7 +769,7 @@ public sealed partial class MainPage
 
     private async void SettingsAIBuild_Click(object sender,RoutedEventArgs e)=>await StartScopedAIIndexAsync();
     private async void SettingsAICancel_Click(object sender,RoutedEventArgs e)=>await CancelActiveAIIndexAsync();
-    private void SettingsAISkipView_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","skipped");
+    private void SettingsAISkipView_Click(object sender,RoutedEventArgs e)=>JumpToInlineAISection("skipped");
     private async void SettingsAISkipRetry_Click(object sender,RoutedEventArgs e)=>await RetrySkippedItemsAsync();
     private async void FolderAIBuild_Click(object sender,RoutedEventArgs e)
     {
@@ -779,8 +779,13 @@ public sealed partial class MainPage
     private async void FolderAISettings_Click(object sender,RoutedEventArgs e)=>await OpenSettingsAsync("ai");
 
     private async void SettingsGettingStarted_Click(object sender,RoutedEventArgs e)=>await OpenGettingStartedGuideAsync(fromSettings:true);
-    private void SettingsAIIndex_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","details");
-    private void SettingsAIMediaPrep_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","media");
+    private void SettingsAIIndex_Click(object sender,RoutedEventArgs e)=>JumpToInlineAISection("details");
+    private void SettingsAIMediaPrep_Click(object sender,RoutedEventArgs e)=>JumpToInlineAISection("media");
+    private void JumpToInlineAISection(string target)
+    {
+        if(currentSettingsCategory is "all" or "ai")ScrollInlineAISettingsTo(target);
+        else SetSettingsCategory("ai",target);
+    }
     private async Task LoadLogViewerAsync(string? preferFile=null)
     {
         if(disposed||SettingsLogFileCombo is null||SettingsMaxLogSizeCombo is null||SettingsLogUsageText is null||SettingsLogStatusText is null||SettingsLogContentBox is null)return;
