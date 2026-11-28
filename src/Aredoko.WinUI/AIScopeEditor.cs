@@ -35,6 +35,7 @@ public sealed class AIScopeEditor : IDisposable
     private readonly Dictionary<int,CheckBox> roots=new();
     private readonly string[] kinds=["","book","image","video","audio","archive","material","compressed"];
     private JsonObject? saved;
+    private CancellationTokenSource? countCts;
     private bool initializationStarted,initializing=true,closed,counting,saving,confirmed,jobBusy;
     private int version,target;
     public event Action? StateChanged;
@@ -140,7 +141,7 @@ public sealed class AIScopeEditor : IDisposable
         all.IsChecked=value["root_ids"] is null;
         var chosen=value["root_ids"] is JsonArray ids?ids.Select(n=>n!.GetValue<int>()).ToHashSet():[];
         picker.Restore(chosen);rootQuery.Text="";rootPath.Visibility=Visibility.Collapsed;RenderRoots();
-        kind.SelectedIndex=Array.IndexOf(kinds,value["kind"]?.GetValue<string>()??"");
+        kind.SelectedIndex=Math.Max(0,Array.IndexOf(kinds,value["kind"]?.GetValue<string>()??""));
         bookPages.SelectedIndex=value["book_pages"]?.GetValue<string>()=="all_pages"?1:0;
         var name=value["shelf"]?.GetValue<string>();shelfMode.SelectedIndex=name is null?0:name.Length==0?2:1;shelf.Text=name??"";
         initializing=false;Changed();
@@ -200,6 +201,7 @@ public sealed class AIScopeEditor : IDisposable
     {
         if(initializing||closed)return;
         version++;confirmed=false;target=0;
+        countCts?.Cancel();
         foreach(var block in counts)block.Text="";
         counts[0].Text=AppText.L("条件を変更しました。件数を確認してください。", "Filters changed. Click Check Counts.");
         UpdateUnsavedFeedback();
@@ -209,6 +211,7 @@ public sealed class AIScopeEditor : IDisposable
     private void BookPagesChanged()
     {
         if(initializing||closed)return;
+        countCts?.Cancel();
         UpdateUnsavedFeedback();
         ScopeEdited?.Invoke();
         Sync();
@@ -225,19 +228,22 @@ public sealed class AIScopeEditor : IDisposable
         rootSummary.Text=AppText.L($"表示 {picker.MatchCount:N0} · 選択 {picker.SelectionCount:N0}/{RootPicker.SelectionLimit}", $"Shown {picker.MatchCount:N0} · Selected {picker.SelectionCount:N0}/{RootPicker.SelectionLimit}");
         foreach(var button in pathButtons)button.IsEnabled=!initializing&&!saving;
         shelf.IsEnabled=!initializing&&!saving&&shelfMode.SelectedIndex==1;
-        refresh.IsEnabled=!initializing&&!counting&&!saving;
+        refresh.IsEnabled=!initializing&&!saving;
         save.IsEnabled=!initializing&&!saving&&Dirty&&!jobBusy&&((confirmed&&!counting)||OnlyBookPagesChanged());
-        revert.IsEnabled=!initializing&&!saving&&!counting;
+        revert.IsEnabled=!initializing&&!saving;
         StateChanged?.Invoke();
     }
     public void SetJobBusy(bool busy){if(jobBusy!=busy){jobBusy=busy;if(!initializing&&!saving&&Dirty)UpdateUnsavedFeedback();Sync();}}
     public async Task RefreshCountsAsync()
     {
-        if(initializing||closed||counting||saving)return;
+        if(initializing||closed||saving)return;
+        countCts?.Cancel();countCts?.Dispose();
+        var cts=new CancellationTokenSource();
+        countCts=cts;
         var requested=Draft();int ticket=++version;counting=true;confirmed=false;Sync();
         try {
-            var data=await api.PostAsync("api/library/ai/coverage",AIScopeRequests.Scoped(requested));
-            if(closed||ticket!=version)return;
+            var data=await api.PostAsync("api/library/ai/coverage",AIScopeRequests.Scoped(requested),cts.Token);
+            if(closed||ticket!=version||cts.IsCancellationRequested)return;
             target=data["target_total"]!.GetValue<int>();confirmed=true;
             int? coverageLimit=data["coverage_limit"] is JsonValue covVal&&covVal.TryGetValue<int>(out var covInt)?covInt:null;
             counts[0].Text=AppText.L($"条件に合う候補: {data["candidate_total"]!.GetValue<long>():N0} 件", $"Matching candidates: {data["candidate_total"]!.GetValue<long>():N0}");
@@ -255,12 +261,21 @@ public sealed class AIScopeEditor : IDisposable
                         : AppText.L($"\n本の内部ページ: ✓ {bookTarget:N0} 冊作成済み", $"\nBook inner pages: ✓ {bookTarget:N0} ready"))
                     : "");
             if(Dirty&&!saving)UpdateUnsavedFeedback();
-        } catch(Exception ex){if(!closed&&ticket==version){counts[0].Text=AppText.L("件数を確認できません: ", "Unable to check counts: ")+ex.Message;confirmed=false;}}
-        finally {counting=false;Sync();}
+        }
+        catch(OperationCanceledException) when(cts.IsCancellationRequested||closed||ticket!=version){}
+        catch(Exception ex){if(!closed&&ticket==version){counts[0].Text=AppText.L("件数を確認できません: ", "Unable to check counts: ")+ex.Message;confirmed=false;}}
+        finally
+        {
+            if(ReferenceEquals(countCts,cts))countCts=null;
+            cts.Dispose();
+            if(ticket==version){counting=false;Sync();}
+        }
     }
     private async Task SaveAsync()
     {
         if(!save.IsEnabled||closed)return;
+        bool shouldRefreshCounts=!confirmed||OnlyBookPagesChanged();
+        bool savedOk=false;
         var requested=Draft();saving=true;Sync();
         try {
             var data=await api.PostAsync("api/library/ai/scope",AIScopeRequests.Scoped(requested));
@@ -268,6 +283,7 @@ public sealed class AIScopeEditor : IDisposable
             if(data["valid"]?.GetValue<bool>()!=true)throw new InvalidOperationException(AppText.L("対象を選び直してください。", "Reselect the target scope."));
             saved=(JsonObject)data["scope"]!.DeepClone();applied((JsonObject)saved.DeepClone());
             feedback.Text=AppText.L("✓ 保存しました", "✓ Saved");
+            savedOk=true;
         } catch(Exception ex){
             if(!closed) {
                 // A lost response does not prove the server rejected the save.
@@ -279,6 +295,7 @@ public sealed class AIScopeEditor : IDisposable
                     if(verified is not null&&JsonNode.DeepEquals(NormalizeForCompare(verified),NormalizeForCompare(requested))) {
                         saved=(JsonObject)verified.DeepClone();applied((JsonObject)saved.DeepClone());
                         feedback.Text=AppText.L("✓ 保存しました（再確認済み）", "✓ Saved (verified)");
+                        savedOk=true;
                     } else if(verified is not null&&saved is not null&&JsonNode.DeepEquals(NormalizeForCompare(verified),NormalizeForCompare(saved))) {
                         feedback.Text=AppText.L("保存できません。保存済みの対象を維持しました。件数を確認して再保存してください: ", "Could not save. Kept previously saved scope. Check counts and retry: ")+ex.Message;
                     } else {
@@ -288,6 +305,7 @@ public sealed class AIScopeEditor : IDisposable
             }
         }
         finally {saving=false;Sync();}
+        if(savedOk&&shouldRefreshCounts&&!closed)await RefreshCountsAsync();
     }
-    public void Dispose(){closed=true;version++;}
+    public void Dispose(){closed=true;version++;countCts?.Cancel();countCts?.Dispose();countCts=null;}
 }

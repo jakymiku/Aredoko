@@ -18,6 +18,7 @@ internal static class ImageViewerTests
         var results = new List<MediaRow> { last, row, absent, first };
         var sequence = new ImageViewerSequence(results, 3);
         check(sequence.Count==2 && sequence.Current.Id==3, "sequence keeps result order and skips missing/non-images");
+        check(sequence.PeekItemId(1)==5 && sequence.PeekItemId(-1) is null && sequence.PeekItemId(2) is null, "PeekItemId returns bounded adjacent ID without moving");
         check(!sequence.HasPrevious && !sequence.TryMove(-1) && sequence.Position==0, "sequence stops at first image");
         results.Clear();last.Title="changed";
         check(sequence.Current.Title=="last", "sequence freezes titles and order independent of later results");

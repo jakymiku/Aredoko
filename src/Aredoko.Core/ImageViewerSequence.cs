@@ -19,6 +19,12 @@ public sealed class ImageViewerSequence
     public ViewerImageItem Current => remoteCurrent ?? items[Position];
     public bool HasPrevious => !previousExhausted && Position > 0;
     public bool HasNext => !nextExhausted && Position + 1 < Count;
+    public int? PeekItemId(int offset)
+    {
+        if (IsSession) return null;
+        var target = Position + offset;
+        return target >= 0 && target < Count ? items[target].Id : null;
+    }
 
     public ImageViewerSequence(IEnumerable<MediaRow> results, int selectedId)
     {

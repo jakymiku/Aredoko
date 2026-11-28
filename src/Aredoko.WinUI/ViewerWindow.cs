@@ -152,7 +152,8 @@ internal sealed class ViewerWindow : Window
         {
             if(BeforeCloseAsync is not null)
             {
-                try{await BeforeCloseAsync();}
+                try{await BeforeCloseAsync().WaitAsync(TimeSpan.FromSeconds(3));}
+                catch(TimeoutException){AppLog.Error(new TimeoutException("Timed out waiting for viewer state flush before close."));}
                 catch(Exception flushEx){AppLog.Error(flushEx);}
             }
             closePrepared=true;base.Close();

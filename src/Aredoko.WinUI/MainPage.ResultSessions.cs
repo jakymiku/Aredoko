@@ -54,6 +54,9 @@ public sealed partial class MainPage
         resultsNeedRefresh=true;
         var previous=resultSession;
         if(previous is null)return;
+        var version = searches.Next();
+        similarityCancellation?.Cancel(); similarityCancellation?.Dispose(); similarityCancellation = new();
+        var cancellation = similarityCancellation.Token;
         ResultSession? replacement=null;
         try
         {
@@ -64,10 +67,14 @@ public sealed partial class MainPage
             var oldStart=browseStart;var oldCount=rows.Count;
             resultWindow?.Dispose();resultWindow=null;resultSession=null;
             await CloseResultSessionAsync(previous);
-            replacement=await api.Results.CreateAsync(previous.Conditions, CancellationToken.None);
-            var positions=selected.Length>0?await replacement.LocateAsync(selected,CancellationToken.None):[];
+            if(disposed||!searches.IsCurrent(version)||cancellation.IsCancellationRequested)return;
+            replacement=await api.Results.CreateAsync(previous.Conditions, cancellation);
+            if(disposed||!searches.IsCurrent(version)||cancellation.IsCancellationRequested){await CloseResultSessionAsync(replacement);return;}
+            var positions=selected.Length>0?await replacement.LocateAsync(selected,cancellation):[];
+            if(disposed||!searches.IsCurrent(version)||cancellation.IsCancellationRequested){await CloseResultSessionAsync(replacement);return;}
             ResultPosition? anchorPosition=positions.FirstOrDefault(row=>row.Id==anchorId);
-            if(anchorPosition is null&&anchorId is int known)anchorPosition=(await replacement.LocateAsync([known],CancellationToken.None)).FirstOrDefault();
+            if(anchorPosition is null&&anchorId is int known)anchorPosition=(await replacement.LocateAsync([known],cancellation)).FirstOrDefault();
+            if(disposed||!searches.IsCurrent(version)||cancellation.IsCancellationRequested){await CloseResultSessionAsync(replacement);return;}
             var useVirtual=replacement.Total<=MaxVirtualSlots;
             int start,count;
             if(useVirtual)
@@ -90,11 +97,11 @@ public sealed partial class MainPage
                 var items=new List<MediaRow>();
                 for(var offset=start;offset<start+Math.Max(1,count);)
                 {
-                    var chunk=await window.ReadAsync(offset,Math.Min(120,Math.Max(1,start+count-offset)),CancellationToken.None);
+                    var chunk=await window.ReadAsync(offset,Math.Min(120,Math.Max(1,start+count-offset)),cancellation);
                     items.AddRange(chunk.Items);if(chunk.Items.Count==0)break;offset+=chunk.Items.Count;
                 }
                 var result=new SearchResponse{Total=replacement.Total,Items=items};
-                if(disposed){window.Dispose();await CloseResultSessionAsync(replacement);return;}
+                if(disposed||!searches.IsCurrent(version)||cancellation.IsCancellationRequested){window.Dispose();await CloseResultSessionAsync(replacement);return;}
                 // Literal favorite edits cannot change visual evidence. Reuse
                 // surviving native cells only when all displayed metadata agrees.
                 var keepCards=favoriteOnly&&SearchMode.SelectedIndex==0
@@ -144,9 +151,14 @@ public sealed partial class MainPage
             }
             catch{window.Dispose();throw;}
         }
+        catch(OperationCanceledException) when(!searches.IsCurrent(version)||cancellation.IsCancellationRequested)
+        {
+            if(replacement is not null)await CloseResultSessionAsync(replacement);
+        }
         catch(Exception ex)
         {
             if(replacement is not null)await CloseResultSessionAsync(replacement);
+            if(!searches.IsCurrent(version))return;
             if(ReferenceEquals(resultSession,replacement)){resultWindow?.Dispose();resultWindow=null;resultSession=null;}
             resultsNeedRefresh=true;
             AppLog.Error(ex);

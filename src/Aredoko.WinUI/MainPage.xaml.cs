@@ -59,7 +59,8 @@ public sealed partial class MainPage : Page
     private IReadOnlyList<string> knownShelves=[];
     private readonly HashSet<int> checkedFolderIds=[];
     private FolderSettingsDraft? folderDraft;
-    private bool folderHubOpen, settingsHubOpen, folderTiles, folderPopulating, folderSettingsActive, pollingScan, gettingStartedDismissed, aiIndexReady, scanRootsRefreshed, aiRuntimeChecked, aiRuntimeAvailable;
+    private bool folderHubOpen, settingsHubOpen, folderTiles, folderPopulating, folderSettingsActive, pollingScan, gettingStartedDismissed, aiIndexReady, aiRuntimeChecked, aiRuntimeAvailable;
+    private bool scanRootsRefreshed = true;
     private int lastScanAccessDeniedCount;
     private bool lastScanAccessDeniedTruncated;
     private List<(string RootPath, string RelativePath, bool IsDir)> lastScanAccessDeniedEntries=[];
@@ -293,7 +294,8 @@ public sealed partial class MainPage : Page
     private void UpdateActiveSearchScopeBar()
     {
         if(ActiveSearchScopeText is null||ResetAllFoldersButton is null)return;
-        var isAiOrSimilar=similarityOrigin is not null&&!DirectContentSimilarity||(similarityOrigin is null&&SearchMode.SelectedIndex is >0 and <4&&!string.IsNullOrWhiteSpace(Query.Text));
+        var method=SearchMode.SelectedIndex>=0?SearchMethod.FromIndex(SearchMode.SelectedIndex):SearchMethod.FromIndex(0);
+        var isAiOrSimilar=similarityOrigin is not null&&!DirectContentSimilarity||(similarityOrigin is null&&method.UsesAIModel&&!method.IsDirectContent&&!string.IsNullOrWhiteSpace(Query.Text));
         var (summary,warning)=FolderScopeDescriber.DescribeSearchScope(knownRoots,selectedSearchRoots,isAiOrSimilar,aiScope);
         ActiveSearchScopeText.Text=$"📁 {summary}"+(warning is null?"":$"\n{warning}");
         ToolTipService.SetToolTip(ActiveSearchScopeText,AppText.L("検索する場所：","Search location: ")+summary+(warning is null?"":$"\n{warning}"));
@@ -670,7 +672,8 @@ public sealed partial class MainPage : Page
             if(searches.IsCurrent(version))
             {
                 var aiIndexingActive=ex is ResultSessionException{AIIndexing:true};
-                var isAiMode=origin is not null||SearchMethod.FromIndex(selectedMode).IsAI;
+                var searchMethod=SearchMethod.FromIndex(selectedMode);
+                var isAiMode=origin is not null||searchMethod.UsesAIModel;
                 if(!aiIndexingActive&&ex is ResultSessionException rse&&rse.Status==System.Net.HttpStatusCode.Conflict&&isAiMode&&!disposed)
                 {
                     try
@@ -682,7 +685,7 @@ public sealed partial class MainPage : Page
                     catch{}
                 }
                 if(!searches.IsCurrent(version)||disposed)return;
-                var missingAI=!aiIndexingActive&&origin is null&&ex is not ResultSessionException&&(selectedMode is >0 and <4 or 7 or 8 or 9)&&
+                var missingAI=!aiIndexingActive&&origin is null&&ex is not ResultSessionException&&searchMethod.UsesAIModel&&
                     (ex.Message.Contains("未導入")||ex.Message.Contains("ai_unavailable")||ex.Message.Contains("モデル設定またはAI索引を開けません")||ex.Message.Contains("not installed",StringComparison.OrdinalIgnoreCase));
                 lastQuery=query;lastKind=selectedKind;lastMode=selectedMode;lastRoots=selectedRoots;
                 lastLiteralOnly=literalOnly;lastBoundary=boundary;lastResultGroup=resultGroup;UpdateActiveSearchScopeBar();
@@ -696,7 +699,7 @@ public sealed partial class MainPage : Page
                     :ex is ResultSessionException?AppText.L("結果の有効期限が切れました。再検索してください","Search results expired. Please search again.")
                     :origin is not null?AppText.L("類似検索に失敗しました","Similarity search failed")
                     :missingAI?AppText.L("AIが未設定です（名前・タグ検索は使えます）","AI is not configured (filename/tag search works normally)")
-                    :selectedMode is >0 and <4 or 7 or 8 or 9?AppText.L($"この条件ではAI検索できません（{AppText.TranslateBackend(ex.Message)}）",$"AI search cannot run with these settings ({AppText.TranslateBackend(ex.Message)})")
+                    :searchMethod.UsesAIModel?AppText.L($"この条件ではAI検索できません（{AppText.TranslateBackend(ex.Message)}）",$"AI search cannot run with these settings ({AppText.TranslateBackend(ex.Message)})")
                     :AppText.L("検索できませんでした","Search failed");
                 EmptyPrepareAIButton.Visibility=missingAI?Visibility.Visible:Visibility.Collapsed;
                 EmptyAIRecovery.Visibility=missingAI||aiIndexingActive?Visibility.Visible:Visibility.Collapsed;
@@ -1888,26 +1891,33 @@ public sealed partial class MainPage : Page
     public async Task<bool> ConfirmDiscardAsync() {
         if(saving||dialogOpen)return false;
         RememberCurrentLocation();
-        if(!FolderDirty)
+        var hasPendingTags=active is not null&&!string.IsNullOrWhiteSpace(Tags.Text);
+        if(!FolderDirty&&!hasPendingTags)
         {
-            if(active is not null&&!string.IsNullOrEmpty(Tags.Text))
-            {
-                var previous=populating;populating=true;
-                try{Tags.Text="";}finally{populating=previous;}
-                UpdateDirty();
-            }
             return true;
         }
         var detailsWereOpen=Details.IsPaneOpen;
         dialogOpen=true;
         try {
-            var dialog=new ContentDialog {XamlRoot=XamlRoot,RequestedTheme=ActualTheme,Title=AppText.L("変更を破棄しますか？","Discard changes?"),Content=FolderTargetTitle.Text,PrimaryButtonText=AppText.L("変更を破棄","Discard"),CloseButtonText=AppText.L("編集を続ける","Continue editing"),DefaultButton=ContentDialogButton.Close};
+            var contentText=FolderDirty
+                ? FolderTargetTitle.Text
+                : AppText.L($"未確定のタグ入力「{Tags.Text.Trim()}」があります。破棄して移動しますか？",$"You have uncommitted tag input (\"{Tags.Text.Trim()}\"). Discard it and continue?");
+            var dialog=new ContentDialog {XamlRoot=XamlRoot,RequestedTheme=ActualTheme,Title=AppText.L("変更を破棄しますか？","Discard changes?"),Content=contentText,PrimaryButtonText=AppText.L("変更を破棄","Discard"),CloseButtonText=AppText.L("編集を続ける","Continue editing"),DefaultButton=ContentDialogButton.Close};
             var accepted=await dialog.ShowAsync()==ContentDialogResult.Primary;
-            if(accepted&&FolderDirty&&folderDraft is not null)
+            if(accepted)
             {
-                var ids=folderDraft.TargetIds.ToArray();
-                folderDraft=null;
-                OpenFolderSettingsPanel(ids);
+                if(FolderDirty&&folderDraft is not null)
+                {
+                    var ids=folderDraft.TargetIds.ToArray();
+                    folderDraft=null;
+                    OpenFolderSettingsPanel(ids);
+                }
+                if(active is not null&&!string.IsNullOrEmpty(Tags.Text))
+                {
+                    var previous=populating;populating=true;
+                    try{Tags.Text="";}finally{populating=previous;}
+                    UpdateDirty();
+                }
             }
             return accepted;
         }
@@ -1918,48 +1928,55 @@ public sealed partial class MainPage : Page
         }
     }
     private async Task SaveAsync(bool commitPendingTagBox=true,bool isRevert=false) {
-        if(commitPendingTagBox)CommitTagInput();
-        var snapshot=commitPendingTagBox?Current():CurrentCommitted();
-        if(active is null||saving||dialogOpen||tagReviewSyncItem==active.Id||!EditorState.IsDirty(saved,snapshot))return;
-        var error=snapshot.Validate();
-        if(error is not null){detailSaveError=error;UpdateDirty();return;}
-        // Disabling the editor moves WinUI focus elsewhere. Restore only an
-        // editor control, and only if the user has not chosen another control
-        // while the request was pending. Never take focus from another window.
-        var focused=FocusManager.GetFocusedElement(XamlRoot) as Control;
-        var restore=focused==Tags||focused==CommitTagInputButton||focused==SuggestExistingTagsButton||focused==Shelf||focused==ChooseShelvesButton||focused==OpenActiveShelvesButton||focused==Favorite||focused==Reviewed||focused==Save||focused==RevertEditsButton||focused==FilterByActiveTagButton||focused==DetailFindSimilarButton;
-        var focusState=focused?.FocusState==FocusState.Keyboard?FocusState.Keyboard:FocusState.Programmatic;
-        detailSaveError=null;
-        saving=true;Editor.IsEnabled=false;var id=active.Id;
-        var displacedFocus=FocusManager.GetFocusedElement(XamlRoot);
-        UpdateDirty();
-        try {
-            await api.SaveAsync(id,snapshot);
-            saved=snapshot;active.Tags=snapshot.ParsedTags;active.Shelf=snapshot.Shelf;active.ShelfIds=snapshot.ShelfIds?.ToArray()??[];active.Favorite=snapshot.Favorite;active.Reviewed=snapshot.Reviewed;
-            draftTags=snapshot.ParsedTags;
-            if(commitPendingTagBox||isRevert)
-            {
-                var beforePopulating=populating;populating=true;
-                try{Tags.Text="";}finally{populating=beforePopulating;}
-            }
-            EditStatus.Text=isRevert?AppText.L("元に戻しました（一覧を更新中…）","Reverted (refreshing list…)"):AppText.L("保存しました（一覧を更新中…）","Saved (refreshing list…)");UpdateDetailSaveBar();await RefreshResultRowsAfterEditAsync();
-            if(isRevert)revertStatusActive=true;
-            if(!resultsNeedRefresh)Notice(isRevert?AppText.L("変更を元に戻しました","Changes reverted"):AppText.L("保存しました","Saved"));
-        }catch(Exception ex){Failure(ex);detailSaveError=AppText.L("保存できませんでした（編集内容は残っています）","Could not save (your edits remain)");}
-        finally
+        if(active is null||saving||dialogOpen||tagReviewSyncItem==active.Id)return;
+        if(!await transitions.WaitAsync(0))return;
+        try
         {
-            var unchangedFocus=ReferenceEquals(displacedFocus,FocusManager.GetFocusedElement(XamlRoot));
-            saving=false;Editor.IsEnabled=true;
+            if(disposed||active is null||saving||dialogOpen||tagReviewSyncItem==active.Id)return;
+            if(commitPendingTagBox)CommitTagInput();
+            var snapshot=commitPendingTagBox?Current():CurrentCommitted();
+            if(!EditorState.IsDirty(saved,snapshot))return;
+            var error=snapshot.Validate();
+            if(error is not null){detailSaveError=error;UpdateDirty();return;}
+            // Disabling the editor moves WinUI focus elsewhere. Restore only an
+            // editor control, and only if the user has not chosen another control
+            // while the request was pending. Never take focus from another window.
+            var focused=FocusManager.GetFocusedElement(XamlRoot) as Control;
+            var restore=focused==Tags||focused==CommitTagInputButton||focused==SuggestExistingTagsButton||focused==Shelf||focused==ChooseShelvesButton||focused==OpenActiveShelvesButton||focused==Favorite||focused==Reviewed||focused==Save||focused==RevertEditsButton||focused==FilterByActiveTagButton||focused==DetailFindSimilarButton;
+            var focusState=focused?.FocusState==FocusState.Keyboard?FocusState.Keyboard:FocusState.Programmatic;
+            detailSaveError=null;
+            saving=true;Editor.IsEnabled=false;var id=active.Id;
+            var displacedFocus=FocusManager.GetFocusedElement(XamlRoot);
             UpdateDirty();
-            if(active is not null)DetailPreview.ContextFlyout=SimilarityMenu(active);
-            if(!disposed&&active?.Id==id&&Details.IsPaneOpen&&restore&&unchangedFocus)
+            try {
+                await api.SaveAsync(id,snapshot);
+                saved=snapshot;active.Tags=snapshot.ParsedTags;active.Shelf=snapshot.Shelf;active.ShelfIds=snapshot.ShelfIds?.ToArray()??[];active.Favorite=snapshot.Favorite;active.Reviewed=snapshot.Reviewed;
+                draftTags=snapshot.ParsedTags;
+                if(commitPendingTagBox||isRevert)
+                {
+                    var beforePopulating=populating;populating=true;
+                    try{Tags.Text="";}finally{populating=beforePopulating;}
+                }
+                EditStatus.Text=isRevert?AppText.L("元に戻しました（一覧を更新中…）","Reverted (refreshing list…)"):AppText.L("保存しました（一覧を更新中…）","Saved (refreshing list…)");UpdateDetailSaveBar();await RefreshResultRowsAfterEditAsync();
+                if(isRevert)revertStatusActive=true;
+                if(!resultsNeedRefresh)Notice(isRevert?AppText.L("変更を元に戻しました","Changes reverted"):AppText.L("保存しました","Saved"));
+            }catch(Exception ex){Failure(ex);detailSaveError=AppText.L("保存できませんでした（編集内容は残っています）","Could not save (your edits remain)");}
+            finally
             {
-                // A successful save disables Save; continue at the tag field.
-                var target=(focused==Save&&!Save.IsEnabled)||(focused==RevertEditsButton&&!RevertEditsButton.IsEnabled)||(focused==CommitTagInputButton&&!CommitTagInputButton.IsEnabled)||(focused==FilterByActiveTagButton&&!FilterByActiveTagButton.IsEnabled)||(focused==DetailFindSimilarButton&&!DetailFindSimilarButton.IsEnabled)?Tags:focused;
-                target?.Focus(focusState);
+                var unchangedFocus=ReferenceEquals(displacedFocus,FocusManager.GetFocusedElement(XamlRoot));
+                saving=false;Editor.IsEnabled=true;
+                UpdateDirty();
+                if(active is not null)DetailPreview.ContextFlyout=SimilarityMenu(active);
+                if(!disposed&&active?.Id==id&&Details.IsPaneOpen&&restore&&unchangedFocus)
+                {
+                    // A successful save disables Save; continue at the tag field.
+                    var target=(focused==Save&&!Save.IsEnabled)||(focused==RevertEditsButton&&!RevertEditsButton.IsEnabled)||(focused==CommitTagInputButton&&!CommitTagInputButton.IsEnabled)||(focused==FilterByActiveTagButton&&!FilterByActiveTagButton.IsEnabled)||(focused==DetailFindSimilarButton&&!DetailFindSimilarButton.IsEnabled)?Tags:focused;
+                    target?.Focus(focusState);
+                }
+                if(PendingAutoSearch){searchTimer.Stop();searchTimer.Start();}
             }
-            if(PendingAutoSearch){searchTimer.Stop();searchTimer.Start();}
         }
+        finally{transitions.Release();}
     }
     private async void Save_Click(object sender,RoutedEventArgs e)=>await SaveAsync();
     private async void RevertEdits_Click(object sender,RoutedEventArgs e)
@@ -2563,7 +2580,7 @@ public sealed partial class MainPage : Page
                     pendingSimilarity=(targetRow,null);
                     window?.Close();
                 };
-                viewer.NavigateToItemRequested+=async(neighbor,_)=>await SwapToNeighborAsync(neighbor,direction:1);
+                viewer.NavigateToItemRequested+=async(neighbor,direction)=>await SwapToNeighborAsync(neighbor,direction);
                 viewer.CloseRequested+=(_,_)=>window?.Close();
                 viewer.AttachNavigation(viewer);
                 return viewer;
@@ -2681,11 +2698,9 @@ public sealed partial class MainPage : Page
                 }
                 if(!disposed&&lastOpened is int target&&session is not null&&(initialIsImage||target!=itemId))
                     await RestoreViewerSelectionAsync(target,lastOrdinal,session,detailsWereOpen);
-                if(!disposed&&pendingSimilarity is null&&editDetails&&(initialIsImage
-                    ?(session is not null&&ReferenceEquals(resultSession,session)&&!PendingSearch&&active is {} currentImg&&currentImg.Id==lastOpened)
-                    :(active is {} currentBook&&currentBook.Id==itemId)))
-                    await OpenDetailsAfterViewerAsync(active!);
-                else if(!disposed&&pendingSimilarity is null&&detailsWereOpen&&active?.Id==itemId)
+                if(!disposed&&pendingSimilarity is null&&editDetails&&session is not null&&ReferenceEquals(resultSession,session)&&!PendingSearch&&active is {} current&&current.Id==lastOpened)
+                    await OpenDetailsAfterViewerAsync(current);
+                else if(!disposed&&pendingSimilarity is null&&detailsWereOpen&&active is {} kept&&kept.Id==(lastOpened??itemId))
                 {
                     Details.IsPaneOpen=true;(initialIsImage?OpenImage:OpenBook).Focus(FocusState.Programmatic);
                 }
@@ -3044,7 +3059,6 @@ public sealed partial class MainPage : Page
             UpdateLayoutToggleVisuals();
             RestoreNavigation();
             RenderFolderHub();
-            scanPollTimer.Start();
             _ = RefreshFolderAIStatusAsync(fetchCoverage:true);
             if(focusRootId is int targetId)
             {
@@ -3690,8 +3704,8 @@ public sealed partial class MainPage : Page
             if(rows.Count==0&&!knownRoots.Any(root=>root.Enabled&&root.PresentCount>0))
             {
                 emptyLibraryScanJob=started["job_id"]?.GetValue<long>();
-                if(emptyLibraryScanJob is not null&&!scanPollTimer.IsRunning)scanPollTimer.Start();
             }
+            if(!scanPollTimer.IsRunning)scanPollTimer.Start();
             scanRootsRefreshed=false;
             ScanStatus.Text=mode=="list_and_ai"?AppText.L("更新開始（一覧＋AI検索データ）","Refresh started (file list + AI search index)"):AppText.L("更新開始（一覧のみ）","Refresh started (file list only)");
             await PollScanStateAsync();
@@ -3905,6 +3919,14 @@ public sealed partial class MainPage : Page
             {
                 scanRootsRefreshed = false;
             }
+            if(anyRunning)
+            {
+                if(!scanPollTimer.IsRunning)scanPollTimer.Start();
+            }
+            else if(emptyLibraryScanJob is null&&scanPollTimer.IsRunning)
+            {
+                scanPollTimer.Stop();
+            }
 
             var deniedSuffix=lastScanAccessDeniedCount>0
                 ?AppText.L($" · アクセス拒否 {lastScanAccessDeniedCount:N0}件スキップ",$" · {lastScanAccessDeniedCount:N0} access-denied skipped")
@@ -4069,6 +4091,7 @@ public sealed partial class MainPage : Page
     {
         if(dialogOpen||saving||!await transitions.WaitAsync(0))return;
         var timer=DispatcherQueue.CreateTimer();timer.Interval=TimeSpan.FromSeconds(1);
+        using var dialogCts=new CancellationTokenSource();
         bool reload=false,openEnvironment=false,openDownload=false;
         XamlRoot? capturedRoot=null;
         Windows.Foundation.TypedEventHandler<XamlRoot,XamlRootChangedEventArgs>? rootChanged=null;
@@ -4227,27 +4250,14 @@ public sealed partial class MainPage : Page
                 var match=box.Items.OfType<ComboBoxItem>().FirstOrDefault(x=>x.Tag is string s && s==value);
                 box.SelectedItem=match ?? box.Items.OfType<ComboBoxItem>().FirstOrDefault();
             }
-            async Task RefreshResource()
-            {
-                try {
-                    var policy=await api.GetAsync("api/library/ai/resource");
-                    SelectStringOption(modeChoice,policy["policy"]?["index_mode"]?.GetValue<string>() ?? "normal");
-                    SelectOption(idleChoice,policy["policy"]?["idle_release_seconds"]?.GetValue<int>() ?? 0,AppText.L("秒","s"));
-                    SelectOption(pauseChoice,policy["policy"]?["index_pause_ms"]?.GetValue<int>() ?? 0,"ms");
-                    resourceResult.Text=AppText.L("保存後すぐ適用されます","Applies right away after saving");
-                } catch(Exception ex) {resourceResult.Text=AppText.L("設定を取得できません: ","Could not load settings: ")+AppText.TranslateBackend(ex.Message);}
-            }
-            saveResource.Click+=async (_,_)=>{
-                if(idleChoice.SelectedItem is not ComboBoxItem idle || idle.Tag is not int idleValue ||
-                   pauseChoice.SelectedItem is not ComboBoxItem pause || pause.Tag is not int pauseValue)return;
-                var modeValue=(modeChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "normal";
-                saveResource.IsEnabled=false;modeChoice.IsEnabled=false;idleChoice.IsEnabled=false;pauseChoice.IsEnabled=false;
-                try {
-                    await api.PostAsync("api/library/ai/resource",new JsonObject{{"idle_release_seconds",idleValue},{"index_pause_ms",pauseValue},{"index_mode",modeValue}});
-                    resourceResult.Text=AppText.L("✓ 保存しました（次のバッチ／待機時間から有効）","✓ Saved (takes effect on next batch/idle step)");
-                }catch(Exception ex){resourceResult.Text=AppText.L("保存できません: ","Could not save: ")+AppText.TranslateBackend(ex.Message);}
-                finally{saveResource.IsEnabled=true;modeChoice.IsEnabled=true;idleChoice.IsEnabled=true;pauseChoice.IsEnabled=true;}
-            };
+            ContentDialog? dialog=null;
+            var closeDiscardNotice=new TextBlock {TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed,Style=(Style)Resources["MediaMetadataStyle"]};
+            AutomationProperties.SetAutomationId(closeDiscardNotice,"AISettingsUnsavedCloseNotice");
+            bool confirmDiscardClose=false;
+            string savedResourceMode="normal";
+            int savedIdleSeconds=0, savedPauseMs=0;
+            bool resourceLoaded=false, savingResource=false;
+            bool HasUnsavedResourceChanges()=>resourceLoaded&&((modeChoice.SelectedItem as ComboBoxItem)?.Tag as string!=savedResourceMode||(idleChoice.SelectedItem as ComboBoxItem)?.Tag as int?!=savedIdleSeconds||(pauseChoice.SelectedItem as ComboBoxItem)?.Tag as int?!=savedPauseMs);
             var scopePagesSummary=new TextBlock {TextWrapping=TextWrapping.Wrap,Style=(Style)Resources["MediaMetadataStyle"]};
             AutomationProperties.SetAutomationId(scopePagesSummary,"AIScopePagesSummary");
             var scopeUnsavedNotice=new TextBlock {TextWrapping=TextWrapping.Wrap,Visibility=Visibility.Collapsed,Style=(Style)Resources["MediaMetadataStyle"]};
@@ -4255,9 +4265,52 @@ public sealed partial class MainPage : Page
             void UpdateScopePagesSummary()=>scopePagesSummary.Text=AppText.L("CBZ・本の対象: ","CBZ & book pages: ")+(aiScope?["book_pages"]?.GetValue<string>()=="all_pages"?AppText.L("内部のすべての画像を含む","Include all inner pages"):AppText.L("表紙のみ","Covers only"));
             UpdateScopePagesSummary();
             using var scopeEditor=new AIScopeEditor(api,value=>{if(!JsonNode.DeepEquals(aiScope,value))reload=true;aiScope=value;aiScopeError=AppText.L("AI検索の対象範囲を選び直して保存してください。","Please re-select and save your AI search scope.");UpdateScopePagesSummary();});
+            bool HasUnsavedDialogChanges()=>scopeEditor.HasUnsavedChanges||modelApply.IsEnabled||HasUnsavedResourceChanges();
+            void ResetDiscardConfirm()
+            {
+                if(confirmDiscardClose)
+                {
+                    confirmDiscardClose=false;
+                    closeDiscardNotice.Visibility=Visibility.Collapsed;
+                    if(dialog is not null)dialog.CloseButtonText=AppText.L("閉じる","Close");
+                }
+            }
+            async Task RefreshResource()
+            {
+                try {
+                    var policy=await api.GetAsync("api/library/ai/resource");
+                    savedResourceMode=policy["policy"]?["index_mode"]?.GetValue<string>() ?? "normal";
+                    savedIdleSeconds=policy["policy"]?["idle_release_seconds"]?.GetValue<int>() ?? 0;
+                    savedPauseMs=policy["policy"]?["index_pause_ms"]?.GetValue<int>() ?? 0;
+                    SelectStringOption(modeChoice,savedResourceMode);
+                    SelectOption(idleChoice,savedIdleSeconds,AppText.L("秒","s"));
+                    SelectOption(pauseChoice,savedPauseMs,"ms");
+                    resourceLoaded=true;
+                    resourceResult.Text=AppText.L("保存後すぐ適用されます","Applies right away after saving");
+                    ResetDiscardConfirm();
+                } catch(Exception ex) {resourceResult.Text=AppText.L("設定を取得できません: ","Could not load settings: ")+AppText.TranslateBackend(ex.Message);}
+            }
+            modeChoice.SelectionChanged+=(_,_)=>ResetDiscardConfirm();
+            idleChoice.SelectionChanged+=(_,_)=>ResetDiscardConfirm();
+            pauseChoice.SelectionChanged+=(_,_)=>ResetDiscardConfirm();
+            modelChoice.SelectionChanged+=(_,_)=>ResetDiscardConfirm();
+            saveResource.Click+=async (_,_)=>{
+                if(idleChoice.SelectedItem is not ComboBoxItem idle || idle.Tag is not int idleValue ||
+                   pauseChoice.SelectedItem is not ComboBoxItem pause || pause.Tag is not int pauseValue)return;
+                var modeValue=(modeChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? "normal";
+                savingResource=true;saveResource.IsEnabled=false;modeChoice.IsEnabled=false;idleChoice.IsEnabled=false;pauseChoice.IsEnabled=false;
+                try {
+                    await api.PostAsync("api/library/ai/resource",new JsonObject{{"idle_release_seconds",idleValue},{"index_pause_ms",pauseValue},{"index_mode",modeValue}});
+                    savedResourceMode=modeValue;savedIdleSeconds=idleValue;savedPauseMs=pauseValue;resourceLoaded=true;
+                    ResetDiscardConfirm();
+                    resourceResult.Text=AppText.L("✓ 保存しました（次のバッチ／待機時間から有効）","✓ Saved (takes effect on next batch/idle step)");
+                }catch(Exception ex){resourceResult.Text=AppText.L("保存できません: ","Could not save: ")+AppText.TranslateBackend(ex.Message);}
+                finally{savingResource=false;saveResource.IsEnabled=true;modeChoice.IsEnabled=true;idleChoice.IsEnabled=true;pauseChoice.IsEnabled=true;}
+            };
             bool availableForIndex=false,indexRunning=false,starting=false;
             void UpdateStart()
             {
+                if(!scopeEditor.HasUnsavedChanges&&confirmDiscardClose&&!HasUnsavedDialogChanges())ResetDiscardConfirm();
                 start.IsEnabled=availableForIndex&&!indexRunning&&!starting&&!planningContinuation&&scopeEditor.Ready;
                 planContinuation.IsEnabled=availableForIndex&&!indexRunning&&!starting&&!planningContinuation&&scopeEditor.Ready&&aiScope is not null;
                 startContinuation.IsEnabled=availableForIndex&&!indexRunning&&!starting&&!planningContinuation&&continuationPlan?.CanStart==true&&continuationPlan?.Profile==activeProfile&&aiScope is not null;
@@ -4274,9 +4327,10 @@ public sealed partial class MainPage : Page
                         : AppText.L("⚠ 対象範囲に未保存の変更があります。「件数を確認」のあと「保存」を押してください。","⚠ Unsaved scope changes. Click Check Counts, then Save.");
                 }
             }
-            scopeEditor.ScopeEdited+=InvalidateContinuationPlan;
+            scopeEditor.ScopeEdited+=()=>{InvalidateContinuationPlan();ResetDiscardConfirm();};
             scopeEditor.StateChanged+=UpdateStart;
             bool polling=false;
+            int refreshGeneration=0;
             bool releasing=false;
             release.Click+=async (_,_)=>{
                 releasing=true;release.IsEnabled=false;
@@ -4284,14 +4338,17 @@ public sealed partial class MainPage : Page
                     var result=await api.PostAsync("api/library/ai/release",new JsonObject());
                     releaseResult.Text=result["released"]?.GetValue<bool>()==true?AppText.L("解放しました。次の検索でモデルを準備します。","Released. The model will load again on the next search."):AppText.L("AIは既にメモリから解放されています。","AI is already unloaded from memory.");
                 }catch(Exception ex){releaseResult.Text=AppText.L("解放できません: ","Could not release: ")+AppText.TranslateBackend(ex.Message);}
-                finally{releasing=false;await Refresh();}
+                finally{releasing=false;await Refresh(force:true);}
             };
-            async Task Refresh()
+            async Task Refresh(bool force=false)
             {
-                if(polling||disposed)return;polling=true;
+                if(disposed||dialogCts.IsCancellationRequested||(!force&&polling))return;
+                int gen=++refreshGeneration;
+                polling=true;
                 try
                 {
-                    var data=await api.GetAsync("api/library/ai/status");
+                    var data=await api.GetAsync("api/library/ai/status",dialogCts.Token);
+                    if(disposed||dialogCts.IsCancellationRequested||gen!=refreshGeneration)return;
                     var available=data["available"]!.GetValue<bool>();
                     var state=data["state"]!.GetValue<string>();
                     var running=state is "running" or "cancelling";
@@ -4391,13 +4448,14 @@ public sealed partial class MainPage : Page
                     }
                     ApplyRuntimeVerificationSnapshot(data);
                 }
-                catch(Exception ex){availableForIndex=false;resumableChunks=null;resumableContinuation=null;ownedPageJob=null;ownedContinuationJob=null;status.Text=AppText.TranslateBackend(ex.Message);start.IsEnabled=resumeChunks.IsEnabled=resumeContinuation.IsEnabled=planContinuation.IsEnabled=startContinuation.IsEnabled=cancel.IsEnabled=false;}
-                finally{polling=false;}
+                catch(OperationCanceledException) when(dialogCts.IsCancellationRequested){}
+                catch(Exception ex){if(!dialogCts.IsCancellationRequested&&gen==refreshGeneration){availableForIndex=false;resumableChunks=null;resumableContinuation=null;ownedPageJob=null;ownedContinuationJob=null;status.Text=AppText.TranslateBackend(ex.Message);start.IsEnabled=resumeChunks.IsEnabled=resumeContinuation.IsEnabled=planContinuation.IsEnabled=startContinuation.IsEnabled=cancel.IsEnabled=false;}}
+                finally{if(gen==refreshGeneration)polling=false;}
             }
             start.Click+=async(_,_)=>{
                 if(!start.IsEnabled||aiScope is null)return;
                 starting=true;UpdateStart();
-                try{await api.PostAsync("api/library/ai/index",AIScopeRequests.Scoped(aiScope));reload=true;await Refresh();}
+                try{await api.PostAsync("api/library/ai/index",AIScopeRequests.Scoped(aiScope));reload=true;await Refresh(force:true);}
                 catch(Exception ex){status.Text=AppText.TranslateBackend(ex.Message);}
                 finally{starting=false;UpdateStart();}
             };
@@ -4432,7 +4490,7 @@ public sealed partial class MainPage : Page
                     reload=true;
                     ownedContinuationJob=started.JobId;
                     InvalidateContinuationPlan();
-                    await Refresh();
+                    await Refresh(force:true);
                 }
                 catch(Exception ex){status.Text=ex.Message;InvalidateContinuationPlan();}
                 finally{starting=false;UpdateStart();}
@@ -4440,14 +4498,14 @@ public sealed partial class MainPage : Page
             resumeBooks.Click+=async(_,_)=>{
                 if(!resumeBooks.IsEnabled||resumableBooks is null||aiScope is null)return;
                 starting=true;UpdateStart();
-                try{await api.PageEvidences.ResumeBatchAsync(resumableBooks.JobId,aiScope,resumableBooks.Profile);reload=true;await Refresh();}
+                try{await api.PageEvidences.ResumeBatchAsync(resumableBooks.JobId,aiScope,resumableBooks.Profile);reload=true;await Refresh(force:true);}
                 catch(Exception ex){status.Text=ex.Message;}
                 finally{starting=false;UpdateStart();}
             };
             resumeChunks.Click+=async(_,_)=>{
                 if(!resumeChunks.IsEnabled||resumableChunks is null||aiScope is null)return;
                 starting=true;UpdateStart();
-                try{await api.PageEvidences.ResumeChunksAsync(resumableChunks,aiScope);reload=true;await Refresh();}
+                try{await api.PageEvidences.ResumeChunksAsync(resumableChunks,aiScope);reload=true;await Refresh(force:true);}
                 catch(Exception ex){status.Text=ex.Message;}
                 finally{starting=false;UpdateStart();}
             };
@@ -4460,7 +4518,7 @@ public sealed partial class MainPage : Page
                     reload=true;
                     ownedContinuationJob=resumed.JobId;
                     InvalidateContinuationPlan();
-                    await Refresh();
+                    await Refresh(force:true);
                 }
                 catch(Exception ex){status.Text=ex.Message;}
                 finally{starting=false;UpdateStart();}
@@ -4477,7 +4535,7 @@ public sealed partial class MainPage : Page
                     else
                         await api.PostAsync("api/library/ai/cancel",new JsonObject());
                     reload=true;
-                    await Refresh();
+                    await Refresh(force:true);
                 }
                 catch(Exception ex){status.Text=ex.Message;}
                 finally{UpdateStart();}};
@@ -4551,6 +4609,7 @@ public sealed partial class MainPage : Page
             indexInfo.Children.Add(status);
             indexInfo.Children.Add(scopePagesSummary);
             indexInfo.Children.Add(scopeUnsavedNotice);
+            indexInfo.Children.Add(closeDiscardNotice);
             indexInfo.Children.Add(statusDetailExpander);
             indexInfo.Children.Add(continuationText);
             indexInfo.Children.Add(indexActions);
@@ -4566,7 +4625,7 @@ public sealed partial class MainPage : Page
             var indexCard=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=indexRow};
             Grid.SetRow(indexCard,2);content.Children.Add(indexCard);
             await RefreshProfiles();await RefreshResource();await Refresh();UpdateScopePagesSummary();timer.Start();
-            var dialog=new ContentDialog {XamlRoot=XamlRoot,RequestedTheme=ActualTheme,Title=AppText.L("AI検索を設定","Configure AI Search"),Content=content,CloseButtonText=AppText.L("閉じる","Close")};
+            dialog=new ContentDialog {XamlRoot=XamlRoot,RequestedTheme=ActualTheme,Title=AppText.L("AI検索を設定","Configure AI Search"),Content=content,CloseButtonText=AppText.L("閉じる","Close")};
             dialog.Resources["ContentDialogMaxWidth"]=680d;
             AutomationProperties.SetAutomationId(dialog,"AISettingsDialog");
             dialog.Opened+=(_,_)=>{
@@ -4578,14 +4637,25 @@ public sealed partial class MainPage : Page
                     DispatcherQueue.TryEnqueue(()=>mediaCard.StartBringIntoView());
                 }
             };
-            environmentButton.Click+=(_,_)=>{if(scopeEditor.Saving)return;openEnvironment=true;dialog.Hide();};
-            downloadButton.Click+=(_,_)=>{if(scopeEditor.Saving)return;openDownload=true;dialog.Hide();};
-            dialog.Closing+=(_,args)=>{if(scopeEditor.Saving)args.Cancel=true;};
+            environmentButton.Click+=(_,_)=>{if(scopeEditor.Saving||savingProfile||savingResource)return;openEnvironment=true;dialog.Hide();};
+            downloadButton.Click+=(_,_)=>{if(scopeEditor.Saving||savingProfile||savingResource)return;openDownload=true;dialog.Hide();};
+            dialog.Closing+=(_,args)=>{
+                if(scopeEditor.Saving||savingProfile||savingResource){args.Cancel=true;return;}
+                if(!openEnvironment&&!openDownload&&!confirmDiscardClose&&HasUnsavedDialogChanges())
+                {
+                    args.Cancel=true;
+                    confirmDiscardClose=true;
+                    closeDiscardNotice.Text=AppText.L("未保存の変更があります。破棄して閉じる場合は、もう一度「破棄して閉じる」を押してください。","You have unsaved changes. Click \"Discard & Close\" again to close without saving.");
+                    closeDiscardNotice.Visibility=Visibility.Visible;
+                    dialog.CloseButtonText=AppText.L("破棄して閉じる","Discard & Close");
+                }
+            };
             await dialog.ShowAsync();
         }
         catch(Exception ex){Failure(ex);}
         finally
         {
+            dialogCts.Cancel();
             if(capturedRoot is not null&&rootChanged is not null)capturedRoot.Changed-=rootChanged;
             timer.Stop();dialogOpen=false;
             try
@@ -4594,10 +4664,10 @@ public sealed partial class MainPage : Page
                 {
                     if(settingsHubOpen||folderHubOpen)
                     {
-                        if(SearchMethod.FromIndex(lastMode).IsAI||similarityOrigin is not null)resultsNeedRefresh=true;
+                        if(SearchMethod.FromIndex(lastMode).UsesAIModel||similarityOrigin is not null)resultsNeedRefresh=true;
                         if(folderHubOpen)_ = RefreshFolderAIStatusAsync(fetchCoverage:true,force:true);
                     }
-                    else if(SearchMethod.FromIndex(lastMode).IsAI||similarityOrigin is not null)
+                    else if(SearchMethod.FromIndex(lastMode).UsesAIModel||similarityOrigin is not null)
                     {
                         await LoadAsync();
                     }

@@ -82,7 +82,7 @@ static class TagReviewTests
               prop.Summary.Contains("未承認タグ候補: candidate-one、candidate-two")&&prop.Summary.Contains("本の先頭ページのみ")&&prop.Summary.Contains("元ファイル変更あり"),
               "candidate search response parses provenance, cover evidence, and stale state");
         var semanticMethod=SearchMethod.FromIndex(6);
-        check(semanticMethod.IsTagCandidates&&semanticMethod.IsTagSemantic&&!semanticMethod.IsAI,"separate pending-tag semantic search mode");
+        check(semanticMethod.IsTagCandidates&&semanticMethod.IsTagSemantic&&!semanticMethod.IsAI&&semanticMethod.UsesAIModel,"separate pending-tag semantic search mode");
         var semanticSearch=JsonNode.Parse(searchJson)!.AsObject();
         semanticSearch["search_mode"]="pending-proposals-semantic";semanticSearch["score_kind"]="cosine";
         semanticSearch["pending_total"]=2;semanticSearch["indexed_total"]=1;semanticSearch["index_remaining"]=1;

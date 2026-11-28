@@ -10,6 +10,7 @@ public readonly record struct SearchMethod(bool IsAI, string Source)
     public bool IsVideoContent => Source == "video-direct";
     public bool IsVideoAudioContent => Source == "video-audio-direct";
     public bool IsDirectContent => IsAudioContent || IsVideoContent || IsVideoAudioContent;
+    public bool UsesAIModel => IsAI || IsTagSemantic;
 
     public static SearchMethod FromIndex(int index) => index switch
     {

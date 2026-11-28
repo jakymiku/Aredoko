@@ -21,6 +21,8 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
     private readonly ReaderProgressWriter progressWriter;
     private CancellationTokenSource? preload;
     private Task preloadTask=Task.CompletedTask;
+    private CancellationTokenSource? loadRequest;
+    private int? pendingPage;
     private bool closing;
     private readonly int itemId;
     private readonly CancellationTokenSource lifetime = new();
@@ -52,6 +54,7 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
     private int scrubTargetPage;
     private int? pendingScrubPage;
     private bool updatingScrubber, scrubberDragging;
+    private readonly StackPanel pageNavGroup = new() { Orientation = Orientation.Horizontal, Spacing = 4 };
     private readonly TextBlock count = new() { Text = "—", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
     private readonly TextBlock zoom = new() { Text = "100%", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock status = new() { Visibility = Visibility.Collapsed, TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center };
@@ -118,7 +121,8 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
         ViewerInputGestures.AttachPan(viewport);
         ViewerChromeController.StylePillButton(favorite.Button);
         var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=4,HorizontalAlignment=HorizontalAlignment.Center};
-        foreach(var control in new UIElement[]{fit,actualSize,zoomOut,zoomIn,zoom,ViewerChromeController.Divider(),previous,count,next,scrubberHost,ViewerChromeController.Divider(),favorite.Button,editDetails,retry,reopen,settings,pinButton})actions.Children.Add(control);
+        UpdateDirectionControls();
+        foreach(var control in new UIElement[]{fit,actualSize,zoomOut,zoomIn,zoom,ViewerChromeController.Divider(),pageNavGroup,scrubberHost,ViewerChromeController.Divider(),favorite.Button,editDetails,retry,reopen,settings,pinButton})actions.Children.Add(control);
         Identify(pageScrubber,"ReaderPageSeek",AppText.L("ページ位置の移動", "Go to page"));
         pageScrubber.AddHandler(PointerPressedEvent,new PointerEventHandler((_,_)=>{scrubberDragging=true;scrubTimer.Stop();hideTimer.Show();}),true);
         pageScrubber.AddHandler(PointerReleasedEvent,new PointerEventHandler((_,_)=>FinishScrubDrag()),true);
@@ -158,7 +162,7 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
         foreach(var (value,label,id) in new[]{(ReaderDisplayMode.Single,AppText.L("単ページ", "Single page"),"ReaderSingle"),(ReaderDisplayMode.RightToLeft,AppText.L("見開き（右→左）", "Spread (Right → Left)"),"ReaderRtl"),(ReaderDisplayMode.LeftToRight,AppText.L("見開き（左→右）", "Spread (Left → Right)"),"ReaderLtr")})
         {
             var option=new RadioMenuFlyoutItem{Text=label,GroupName="ReaderDisplay",Tag=value,IsChecked=value==ReaderDisplayMode.Single};Identify(option,id,label);modes.Add(option);menu.Items.Add(option);
-            option.Click+=async(_,_)=>{if(busy||disposed)return;allowProgressSave=true;mode=value;previous.Content=new SymbolIcon(mode==ReaderDisplayMode.RightToLeft?Symbol.Forward:Symbol.Back);next.Content=new SymbolIcon(mode==ReaderDisplayMode.RightToLeft?Symbol.Back:Symbol.Forward);if(manifest is not null)await LoadAsync(ReaderSpreadPolicy.Anchor(page,manifest.PageCount,mode));};
+            option.Click+=async(_,_)=>{if(busy||disposed)return;allowProgressSave=true;mode=value;UpdateDirectionControls();if(manifest is not null)await LoadAsync(ReaderSpreadPolicy.Anchor(page,manifest.PageCount,mode));};
         }
         menu.Items.Add(new MenuFlyoutSeparator());menu.Items.Add(saveProgress);
         saveProgress.Click+=async(_,_)=>{if(busy||disposed||!loaded||manifest is null)return;allowProgressSave=true;busy=true;UpdateActions();try{await SaveProgressAsync(manifest);}finally{busy=false;if(!disposed)UpdateActions();}};
@@ -209,6 +213,25 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
         if(busy)pendingScrubPage=anchor;
         else _=LoadAsync(anchor);
     }
+    private void UpdateDirectionControls()
+    {
+        var rtl=mode==ReaderDisplayMode.RightToLeft;
+        previous.Content=new SymbolIcon(rtl?Symbol.Forward:Symbol.Back);
+        next.Content=new SymbolIcon(rtl?Symbol.Back:Symbol.Forward);
+        pageNavGroup.Children.Clear();
+        if(rtl)
+        {
+            pageNavGroup.Children.Add(next);
+            pageNavGroup.Children.Add(count);
+            pageNavGroup.Children.Add(previous);
+        }
+        else
+        {
+            pageNavGroup.Children.Add(previous);
+            pageNavGroup.Children.Add(count);
+            pageNavGroup.Children.Add(next);
+        }
+    }
     private static Button IconButton(Symbol symbol)=>ViewerChromeController.PillButton(symbol);
     private static void Identify(DependencyObject control,string id,string name){AutomationProperties.SetAutomationId(control,id);AutomationProperties.SetName(control,name);}
     private void ShowChrome()=>hideTimer.Show();
@@ -216,7 +239,23 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
     public void ShowBoundaryNotice(string message){if(!disposed){ViewerNotice.Set(status,message);ShowChrome();}}
     private async Task StepPageAsync(int direction)
     {
-        if(busy||disposed||closing||favorite.IsSaving||navigatingOut)return;
+        if(disposed||closing||favorite.IsSaving||navigatingOut)return;
+        if(busy)
+        {
+            if(manifest is {} loadingBook)
+            {
+                var currentTarget=pendingPage??targetPage;
+                var nextAnchor=ReaderSpreadPolicy.Move(currentTarget,loadingBook.PageCount,mode,direction,ViewerOptions.Value.LoopBookPages);
+                if(nextAnchor!=currentTarget)
+                {
+                    allowProgressSave=true;
+                    pendingPage=nextAnchor;
+                    targetPage=nextAnchor;
+                    loadRequest?.Cancel();
+                }
+            }
+            return;
+        }
         if(manifest is not {} book)
         {
             if(NavigateOutRequested is not null&&(direction<0?canNavigatePrevious:canNavigateNext))
@@ -277,6 +316,8 @@ public void AttachNavigation(UIElement dialog)
                 if((Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(modifier)&Windows.UI.Core.CoreVirtualKeyStates.Down)!=0)return;
             if(args.Key==VirtualKey.F10){keyboardChrome=true;ShowChrome();args.Handled=true;return;}
             if(args.Key is not(VirtualKey.Left or VirtualKey.Right)||menuOpen)return;
+            if(ViewerInputGestures.IsNativeControlKey(args.OriginalSource,args.Key))return;
+            if(viewport.ZoomFactor>1.01f&&viewport.ScrollableWidth>1)return;
             args.Handled=true;var forward=mode==ReaderDisplayMode.RightToLeft?args.Key==VirtualKey.Left:args.Key==VirtualKey.Right;
             await StepPageAsync(forward?1:-1);
         };
@@ -308,7 +349,7 @@ public void AttachNavigation(UIElement dialog)
             }
             if(cancellation.IsCancellationRequested)return;
             foreach(var option in modes)option.IsChecked=option.Tag is ReaderDisplayMode m&&m==mode;
-            previous.Content=new SymbolIcon(mode==ReaderDisplayMode.RightToLeft?Symbol.Forward:Symbol.Back);next.Content=new SymbolIcon(mode==ReaderDisplayMode.RightToLeft?Symbol.Back:Symbol.Forward);
+            UpdateDirectionControls();
         }
         catch(Exception ex){ReportFailure(ex);}finally{busy=false;if(!disposed)UpdateActions();}
         if(manifest is not null&&!disposed)await LoadAsync(start);
@@ -359,13 +400,15 @@ public void AttachNavigation(UIElement dialog)
         targetPage=target;
         var indexes=ReaderSpreadPolicy.Pages(target,book.PageCount,mode);
         ViewerNotice.Set(status,AppText.L("ページを読み込んでいます…", "Loading page..."));UpdateActions();
+        using var loading=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        loadRequest=loading;
         try
         {
             // Finish cancelled speculative work before foreground reads.
             await preloadTask;
             trace.Mark("preload-drained");
-            var bitmaps=await Task.WhenAll(indexes.Select(index=>ReadPageAsync(book,index,cancellation)));
-            if(disposed||closing||manifest!=book)return;
+            var bitmaps=await Task.WhenAll(indexes.Select(index=>ReadPageAsync(book,index,loading.Token)));
+            if(disposed||closing||manifest!=book||loading.IsCancellationRequested)return;
             page=target;viewport.ChangeView(0,0,1,true);
             currentPageIndexes=indexes;
             image.Source=bitmaps[0];AutomationProperties.SetName(image,AppText.L($"{indexes[0]+1}ページ", $"Page {indexes[0]+1}"));
@@ -378,20 +421,22 @@ public void AttachNavigation(UIElement dialog)
             preload?.Dispose();preload=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             preloadTask=PreloadNextAsync(book,page,mode,preload.Token);
         }
+        catch(OperationCanceledException) when(!disposed&&loading.IsCancellationRequested&&!cancellation.IsCancellationRequested) { }
         catch(Exception ex){ReportFailure(ex);}
         finally
         {
+            if(ReferenceEquals(loadRequest,loading))loadRequest=null;
             busy=false;
             if(!disposed)
             {
-                if(!closing&&pendingScrubPage is int queued&&queued!=page)
+                var nextQueued=pendingPage??pendingScrubPage;
+                pendingPage=null;pendingScrubPage=null;
+                if(!closing&&nextQueued is int queued&&queued!=page)
                 {
-                    pendingScrubPage=null;
                     _=LoadAsync(queued);
                 }
                 else
                 {
-                    pendingScrubPage=null;
                     UpdateActions();
                     if(!keyboardChrome&&!failed)hideTimer.Start();
                 }

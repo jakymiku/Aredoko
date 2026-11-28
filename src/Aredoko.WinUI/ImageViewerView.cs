@@ -44,6 +44,7 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
     public event Action<int>? FindSimilarRequested;
     public event Func<ResultNeighbor, int, Task>? NavigateToItemRequested;
     private CancellationTokenSource? request;
+    private CancellationTokenSource? preloadCts;
     private ViewerImageCodec.NativeAnimation? nativeAnimation;
     private readonly ViewerPageCache<int,BitmapImage> staticCache=new(3,96*1024*1024);
     private AnimationStream? animationStream;
@@ -88,7 +89,17 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
         favorite=new(favoriteSession,message=>ViewerNotice.Set(status,message));
         favorite.Attach();favorite.Changed+=(id,value,kept)=>FavoriteChanged?.Invoke(id,value,kept);
         favorite.ReturnRequested+=()=>CloseRequested?.Invoke(this,EventArgs.Empty);
-        favorite.StateChanged+=()=>{if(favorite.IsSaving)ShowChrome();UpdateControls();hideTimer?.RefreshHoverHint();};
+        favorite.StateChanged+=()=>
+        {
+            if(favorite.IsSaving)ShowChrome();
+            UpdateControls();
+            hideTimer?.RefreshHoverHint();
+            if(!disposed&&!favorite.IsSaving&&!navigating&&pendingScrubOrdinal is int queued)
+            {
+                pendingScrubOrdinal=null;
+                if(queued!=sequence.Position)_=JumpToOrdinalAsync(queued);
+            }
+        };
         hideTimer = new(this,toolbarHost,viewport,()=>keyboardChrome||menuOpen||scrubberDragging||favorite.IsSaving);
         animTimer = DispatcherQueue.CreateTimer(); animTimer.IsRepeating = false;
         animTimer.Tick += (_, _) => AdvanceAnimationFrame();
@@ -243,6 +254,8 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
             if (args.Key is not (VirtualKey.Left or VirtualKey.Right)) return;
             foreach (var modifier in new[] { VirtualKey.Control, VirtualKey.Shift, VirtualKey.Menu, VirtualKey.LeftWindows, VirtualKey.RightWindows })
                 if ((Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(modifier) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0) return;
+            if (ViewerInputGestures.IsNativeControlKey(args.OriginalSource, args.Key)) return;
+            if (viewport.ZoomFactor > 1.01f && viewport.ScrollableWidth > 1) return;
             args.Handled = true; await MoveAsync(args.Key == VirtualKey.Left ? -1 : 1);
         };
     }
@@ -480,7 +493,9 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
             do
             {
                 requestedVersion = version;
-                loaded = false; failed = false; retry.IsEnabled = false; StopAnimation(true);
+                loaded = false; failed = false; retry.IsEnabled = false;
+                preloadCts?.Cancel(); preloadCts?.Dispose(); preloadCts = null;
+                StopAnimation(true);
                 ViewerNotice.Set(status,AppText.L("画像を読み込んでいます…", "Loading image...")); UpdateControls();
                 using var loading = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 request = loading; var cancellation = loading.Token; var item = sequence.Current;
@@ -551,6 +566,9 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
                         trace.Mark("assigned");
                         ContentOpened?.Invoke(sequence.Current.Id);
                         ViewerNotice.Set(status);
+                        preloadCts?.Cancel(); preloadCts?.Dispose();
+                        preloadCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                        _ = PreloadNextImageAsync(item.Id, requestedVersion, preloadCts.Token);
                     }
                 }
                 catch (Exception ex)
@@ -572,6 +590,29 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
         }
         finally { busy = false; if (!disposed) { UpdateControls(); if (!keyboardChrome && !failed) hideTimer.Start(); } }
     }
+    private async Task PreloadNextImageAsync(int currentId, int stamp, CancellationToken token)
+    {
+        if (disposed || stamp != version || token.IsCancellationRequested) return;
+        int? nextId = null;
+        if (!sequence.IsSession)
+        {
+            nextId = sequence.PeekItemId(1);
+        }
+        else if (visualNeighbor is not null && sequence.HasNext && !visualNextExhausted)
+        {
+            try
+            {
+                var neighbor = await visualNeighbor(currentId, 1, token);
+                if (neighbor is not null && ImageViewerPolicy.CanOpen(neighbor.Item))
+                    nextId = neighbor.Item.Id;
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { AppLog.Error(ex); return; }
+        }
+        if (nextId is not int targetId || disposed || stamp != version || token.IsCancellationRequested) return;
+        await staticCache.PreloadAsync(targetId, (etag, ct) => api.OriginalImageSourceAsync(targetId, etag, ct), ViewerImageCodec.DecodeCachedAsync, token);
+    }
+
     public void Dispose()
-    { if (disposed) return; disposed = true; scrubTimer.Stop(); favorite.Dispose();hideTimer.Dispose(); StopAnimation(); lifetime.Cancel(); staticCache.Dispose();image.Source = null; lifetime.Dispose(); }
+    { if (disposed) return; disposed = true; scrubTimer.Stop(); preloadCts?.Cancel(); preloadCts?.Dispose(); preloadCts = null; favorite.Dispose();hideTimer.Dispose(); StopAnimation(); lifetime.Cancel(); staticCache.Dispose();image.Source = null; lifetime.Dispose(); }
 }

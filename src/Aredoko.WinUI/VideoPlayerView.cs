@@ -32,6 +32,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
     private readonly ViewerChromeController hideTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer positionTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer previewTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer singleTapTimer;
     private readonly Slider seekBar = new() { Minimum=0, Maximum=1, SmallChange=1, LargeChange=10, StepFrequency=0.1, IsThumbToolTipEnabled=false, HorizontalAlignment=HorizontalAlignment.Stretch };
     private readonly Image seekImage = new() { Width=256, Height=144, Stretch=Stretch.Uniform };
     private readonly TextBlock seekHint = new() { Text=AppText.L("読み込み中…", "Loading..."), HorizontalAlignment=HorizontalAlignment.Center, VerticalAlignment=VerticalAlignment.Center };
@@ -110,6 +111,8 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         positionTimer.Tick += (_, _) => SyncPosition();
         previewTimer=DispatcherQueue.CreateTimer();previewTimer.Interval=TimeSpan.FromMilliseconds(320);previewTimer.IsRepeating=false;
         previewTimer.Tick+=async(_,_)=>await LoadSeekPreviewAsync();
+        singleTapTimer=DispatcherQueue.CreateTimer();singleTapTimer.Interval=TimeSpan.FromMilliseconds(Math.Min(doubleClickMs,260));singleTapTimer.IsRepeating=false;
+        singleTapTimer.Tick+=(_,_)=>{if(!disposed&&!busy&&loaded&&!failed)TogglePlayPause(revealChrome:false);};
         viewport.Background = (Brush)Application.Current.Resources["SolidBackgroundFillColorBaseBrush"];
         viewport.Children.Add(playerElement);
         Children.Add(viewport);
@@ -150,20 +153,19 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
                 args.Handled=true;
                 preTapPlaying=playing;
                 lastSingleTapTick=Environment.TickCount64;
-                TogglePlayPause(revealChrome:false);
+                singleTapTimer.Stop();
+                singleTapTimer.Start();
             }
         };
         viewport.DoubleTapped+=(_,args)=>
         {
             if(ViewerInputGestures.IsInteractiveControl(args.OriginalSource,viewport))return;
             args.Handled=true;
+            singleTapTimer.Stop();
             var now=Environment.TickCount64;
-            var revertFirstTap=(now-lastSingleTapTick)<=doubleClickMs+100;
             lastDoubleTapTick=now;
             lastMaximizeTick=now;
-            var shouldPlay=revertFirstTap?preTapPlaying:playing;
-            if(loaded&&!busy&&!failed&&shouldPlay!=playing)
-                TogglePlayPause(revealChrome:false);
+            var shouldPlay=playing;
             ToggleMaximizeRequested?.Invoke();
             if(shouldPlay)
                 DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
@@ -258,8 +260,8 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
             else if(previewDisplayed!=previewWanted)
             {
                 seekImage.Visibility=Visibility.Visible;
-                if(seekImage.Source is null){seekHint.Text=AppText.L("読み込み中…", "Loading...");seekHint.Visibility=Visibility.Visible;}
-                else seekTime.Text=VideoPlayerPolicy.FormatPosition(TimeSpan.FromMilliseconds(previewDisplayed),duration).Split(" / ")[0]+AppText.L("（次を準備中）", " (loading...)");
+                seekHint.Text=AppText.L("読み込み中…", "Loading...");
+                seekHint.Visibility=Visibility.Visible;
                 if(!previewBusy){previewTimer.Stop();previewTimer.Start();}
             }
             seekPreview.Visibility=Visibility.Visible;
@@ -270,7 +272,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         Identify(toolbar, "VideoToolbar", isAudio ? AppText.L("音声の操作", "Audio controls") : AppText.L("動画の操作", "Video controls"));
         Identify(settings, "VideoSettings", isAudio ? AppText.L("音声のメニュー", "Audio menu") : AppText.L("動画のメニュー（この場面に似た作品を探す・操作バー設定）", "Video menu (find similar scene, control bar settings)"));
         Identify(playPause, "VideoPlayPause", AppText.L("再生", "Play"));
-        Identify(seekBack, "VideoSeekBack", AppText.L("1秒戻る", "Back 1s")); Identify(seekForward, "VideoSeekForward", AppText.L("1秒進む", "Forward 1s"));
+        Identify(seekBack, "VideoSeekBack", AppText.L("5秒戻る", "Back 5s")); Identify(seekForward, "VideoSeekForward", AppText.L("5秒進む", "Forward 5s"));
         Identify(mute, "VideoMute", AppText.L("消音", "Mute"));
         Identify(volumeDown, "VideoVolumeDown", AppText.L("音量を下げる", "Volume down")); Identify(volumeUp, "VideoVolumeUp", AppText.L("音量を上げる", "Volume up"));
         Identify(retry, "VideoRetry", isAudio ? AppText.L("音声を再試行", "Retry audio") : AppText.L("動画を再試行", "Retry video"));
@@ -281,8 +283,8 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         AutomationProperties.SetAutomationId(status, "VideoStatus");
         AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         hideTimer.AttachHoverHint(playPause, () => playing ? AppText.L("一時停止（Space）", "Pause (Space)") : AppText.L("再生（Space）", "Play (Space)"));
-        hideTimer.AttachHoverHint(seekBack, AppText.L("1秒戻る（←）", "Back 1s (←)"));
-        hideTimer.AttachHoverHint(seekForward, AppText.L("1秒進む（→）", "Forward 1s (→)"));
+        hideTimer.AttachHoverHint(seekBack, AppText.L("5秒戻る（← / Shift+←で1秒）", "Back 5s (← / Shift+← for 1s)"));
+        hideTimer.AttachHoverHint(seekForward, AppText.L("5秒進む（→ / Shift+→で1秒）", "Forward 5s (→ / Shift+→ for 1s)"));
         hideTimer.AttachHoverHint(favorite.Button, () => AutomationProperties.GetName(favorite.Button));
         hideTimer.AttachHoverHint(editDetails, AppText.L("詳細でタグ・棚を編集（プレーヤーを閉じる）", "Edit tags & shelves in details (closes player)"));
         hideTimer.AttachHoverHint(retry, isAudio ? AppText.L("音声の読み込みを再試行", "Retry loading audio") : AppText.L("動画の読み込みを再試行", "Retry loading video"));
@@ -293,7 +295,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         hideTimer.AttachHoverHint(settings, isAudio ? AppText.L("再生メニュー", "Playback menu") : AppText.L("メニュー（この場面に似た作品を探す・操作バー設定）", "Menu (find similar scene, control bar settings)"));
         hideTimer.AttachHoverHint(pinButton, () => ViewerOptions.Value.AlwaysShowControls ? AppText.L("操作バーの固定を解除", "Unpin control bar") : AppText.L("操作バーを常に表示（ピン留め）", "Always show control bar (Pin)"));
         playPause.Click += (_, _) => TogglePlayPause();
-        seekBack.Click += (_, _) => Seek(-1); seekForward.Click += (_, _) => Seek(1);
+        seekBack.Click += (_, _) => Seek(-5); seekForward.Click += (_, _) => Seek(5);
         mute.Click += (_, _) => ToggleMute();
         volumeDown.Click += (_, _) => AdjustVolume(-20); volumeUp.Click += (_, _) => AdjustVolume(20);
         retry.Click += async (_, _) => await OpenCoreAsync(allowAutoPlay: false);
@@ -314,14 +316,16 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         {
             if (args.Key == VirtualKey.Escape) { args.Handled = true; CloseRequested?.Invoke(this, EventArgs.Empty); return; }
             if (args.Key == VirtualKey.Tab) { keyboardChrome = true; ShowChrome(); return; }
-            foreach (var modifier in new[] { VirtualKey.Control, VirtualKey.Shift, VirtualKey.Menu, VirtualKey.LeftWindows, VirtualKey.RightWindows })
+            foreach (var modifier in new[] { VirtualKey.Control, VirtualKey.Menu, VirtualKey.LeftWindows, VirtualKey.RightWindows })
                 if ((Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(modifier) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0) return;
-            if (args.Key == VirtualKey.F10) { keyboardChrome = true; ShowChrome(); args.Handled = true; return; }
+            var shiftDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+            if (!shiftDown && args.Key == VirtualKey.F10) { keyboardChrome = true; ShowChrome(); args.Handled = true; return; }
             if (ViewerInputGestures.IsNativeControlKey(args.OriginalSource,args.Key)) return;
-            if (args.Key == VirtualKey.Space) { args.Handled = true; TogglePlayPause(); return; }
-            if (args.Key == VirtualKey.M) { args.Handled = true; ToggleMute(); return; }
-            if (args.Key == VirtualKey.Left) { args.Handled = true; Seek(-1); return; }
-            if (args.Key == VirtualKey.Right) { args.Handled = true; Seek(1); }
+            if (!shiftDown && args.Key == VirtualKey.Space) { args.Handled = true; TogglePlayPause(); return; }
+            if (!shiftDown && args.Key == VirtualKey.M) { args.Handled = true; ToggleMute(); return; }
+            var step = shiftDown ? 1 : 5;
+            if (args.Key == VirtualKey.Left) { args.Handled = true; Seek(-step); return; }
+            if (args.Key == VirtualKey.Right) { args.Handled = true; Seek(step); }
         };
     }
 
@@ -700,7 +704,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
 
     private void ClearMedia()
     {
-        HideSeekPreview();previewRequest?.Cancel();previewFrames.Clear();previewFrameOrder.Clear();
+        singleTapTimer.Stop();HideSeekPreview();previewRequest?.Cancel();previewFrames.Clear();previewFrameOrder.Clear();
         mediaRange?.Dispose();mediaRange=null;
         positionTimer.Stop();
         playing = false;
@@ -763,7 +767,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         if (disposed) return;
         disposed = true;
         favorite.Dispose();
-        hideTimer.Dispose();menu.Hide();previewTimer.Stop();
+        hideTimer.Dispose();menu.Hide();previewTimer.Stop();singleTapTimer.Stop();
         lifetime.Cancel();
         request?.Cancel();
         ClearMedia();
