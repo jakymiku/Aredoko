@@ -147,21 +147,24 @@ class BackendAuditFixTests(unittest.TestCase):
             cat.sync_index()
             sdir = base / 'sessions'; sdir.mkdir()
             sessions = ResultSessions(cat, lambda cond, consume, stop: consume(lambda page: cat.search(page=page)), parent=sdir)
-            self.addCleanup(sessions.close)
-            created = sessions.create('a' * 32, {'mode': 'literal', 'query': ''})
-            session = sessions._get('a' * 32)
-            item_id = cat.search()['items'][0]['id']
-            class FailingDB:
-                def __enter__(self): return self
-                def __exit__(self, *args): return False
-                def executemany(self, *args): raise sqlite3.OperationalError('database or disk is full')
-            real_db = session.db
-            session.db = FailingDB()
             try:
-                with self.assertRaises(ResultCapacity):
-                    session._pin_identities({item_id: {'id': item_id}}, {item_id: 'sig'})
+                created = sessions.create('a' * 32, {'mode': 'literal', 'query': ''})
+                session = sessions._get('a' * 32)
+                item_id = cat.search()['items'][0]['id']
+                class FailingDB:
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                    def executemany(self, *args): raise sqlite3.OperationalError('database or disk is full')
+                real_db = session.db
+                session.db = FailingDB()
+                try:
+                    with self.assertRaises(ResultCapacity):
+                        session._pin_identities({item_id: {'id': item_id}}, {item_id: 'sig'})
+                finally:
+                    session.db = real_db
             finally:
-                session.db = real_db
+                sessions.close()
+                cat.close()
 
 
 if __name__ == '__main__':
