@@ -9,12 +9,13 @@ import os
 import sys
 import threading
 import time
+import zlib
 
 from ai_profiles import DEFAULT_PROFILE, ModelProfile
 
-MAX_WIRE_LINE = 32 * 1024 * 1024
-MAX_BATCH_TEXTS = 64
-MAX_BATCH_IMAGES = 16
+MAX_WIRE_LINE = 192 * 1024 * 1024
+MAX_BATCH_TEXTS = 128
+MAX_BATCH_IMAGES = 64
 
 
 def _decode_image_b64(raw_b64, Image, ImageOps):
@@ -32,8 +33,44 @@ def _decode_image_b64(raw_b64, Image, ImageOps):
         return None
 
 
+def _decode_image_item(item, Image, ImageOps):
+    if isinstance(item, str):
+        return _decode_image_b64(item, Image, ImageOps)
+    if isinstance(item, dict) and set(item) == {'w', 'h', 'zrgb'}:
+        w, h, zrgb = item.get('w'), item.get('h'), item.get('zrgb')
+        if (type(w) is not int or type(h) is not int or not 1 <= w <= 768 or not 1 <= h <= 768
+                or not isinstance(zrgb, str)):
+            return None
+        try:
+            compressed = base64.b64decode(zrgb, validate=True)
+            if len(compressed) > 8 * 1024 * 1024:
+                return None
+            expected = w * h * 3
+            decomp = zlib.decompressobj()
+            raw = decomp.decompress(compressed, expected + 1)
+            if len(raw) != expected or not decomp.eof:
+                return None
+            return Image.frombytes('RGB', (w, h), raw)
+        except (OSError, ValueError, zlib.error):
+            return None
+    return None
+
+
 def _is_oom(error):
     return type(error).__name__ == 'OutOfMemoryError' or 'out of memory' in str(error).lower()
+
+
+def _encode_with_oom_backoff(encode_fn, items, bs, device, torch):
+    current_bs = max(1, int(bs))
+    while True:
+        try:
+            return encode_fn(items, batch_size=current_bs)
+        except Exception as ex:
+            if not _is_oom(ex) or current_bs <= 1:
+                raise
+            if device == 'cuda':
+                torch.cuda.empty_cache()
+            current_bs = max(1, current_bs // 2)
 
 
 def _auto_tune_batch(model, torch, device, profile, Image):
@@ -51,22 +88,35 @@ def _auto_tune_batch(model, torch, device, profile, Image):
         free_mib = int(free_bytes // (1024 * 1024))
     except (RuntimeError, AttributeError):
         free_mib = 0
-    candidates = (2, 4, 8) if free_mib >= 4000 else ((2, 4) if free_mib >= 2000 else (1, 2))
+    if free_mib >= 8000:
+        candidates = (4, 8, 16, 32, 48, 64)
+    elif free_mib >= 5000:
+        candidates = (4, 8, 16, 32)
+    elif free_mib >= 3000:
+        candidates = (2, 4, 8, 16)
+    elif free_mib >= 1500:
+        candidates = (2, 4, 8)
+    else:
+        candidates = (1, 2)
     sizes = ((768, 512), (512, 768), (640, 640), (768, 432))
-    samples = [Image.new('RGB', sizes[i % len(sizes)], ((i * 37) % 255, (i * 73) % 255, (i * 19) % 255)) for i in range(8)]
+    sample_count = max(candidates)
+    samples = [Image.new('RGB', sizes[i % len(sizes)], ((i * 37) % 255, (i * 73) % 255, (i * 19) % 255)) for i in range(sample_count)]
     best_bs, best_ips = 1, 0.0
     try:
         with torch.inference_mode():
             model.encode_images(samples[:1], batch_size=1)
             torch.cuda.synchronize()
             for bs in candidates:
+                subset = samples[:max(bs, min(16, sample_count))]
                 try:
                     t0 = time.perf_counter()
-                    model.encode_images(samples, batch_size=bs)
+                    model.encode_images(subset, batch_size=bs)
                     torch.cuda.synchronize()
-                    ips = len(samples) / max(1e-6, time.perf_counter() - t0)
-                    if ips > best_ips * 1.05:
+                    ips = len(subset) / max(1e-6, time.perf_counter() - t0)
+                    if ips > best_ips * 1.03:
                         best_bs, best_ips = bs, ips
+                    elif best_ips > 0.0 and ips < best_ips * 0.95:
+                        break
                 except Exception as ex:
                     if not _is_oom(ex):
                         raise
@@ -75,9 +125,10 @@ def _auto_tune_batch(model, torch, device, profile, Image):
     finally:
         for im in samples:
             im.close()
+    tuned_text_batch = 128 if free_mib >= 5000 else (64 if free_mib >= 2000 else 32)
     return {
         'tuned_image_batch': best_bs,
-        'tuned_text_batch': 32,
+        'tuned_text_batch': tuned_text_batch,
         'tuned_images_per_sec': round(best_ips, 1),
         'vram_free_mib': free_mib,
         'device': device,
@@ -179,7 +230,7 @@ def main():
     # Existing single/batch messages fit below this private wire bound.
     # A malformed oversized line terminates the owner rather than parsing a
     # partial next message or allocating without a limit.
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as executor:
         while line := sys.stdin.readline(MAX_WIRE_LINE + 1):
             if len(line) > MAX_WIRE_LINE:
                 print(json.dumps({'error':'SourceLimit'}),file=wire,flush=True);break
@@ -190,7 +241,7 @@ def main():
                 with contextlib.redirect_stdout(sys.stderr), torch.inference_mode():
                     if operation == 'image':
                         if 'cover' not in profile.modalities: raise ValueError('Unsupported modality')
-                        image = _decode_image_b64(request['image'], Image, ImageOps)
+                        image = _decode_image_item(request['image'], Image, ImageOps)
                         if image is None:
                             print(json.dumps({'skip':True}),file=wire,flush=True)
                             continue
@@ -208,49 +259,41 @@ def main():
                                 or any(not isinstance(t, str) or len(t) > 4096 for t in texts)):
                             raise ValueError('Invalid text batch')
                         tuned = ensure_auto_tune()
-                        bs = 64 if (mode == 'turbo' and device == 'cuda') else min(tuned['tuned_text_batch'], 16)
-                        try:
-                            vectors = model.encode_texts('document', texts, batch_size=bs)
-                        except Exception as ex:
-                            if not _is_oom(ex): raise
-                            if device == 'cuda': torch.cuda.empty_cache()
-                            vectors = model.encode_texts('document', texts, batch_size=1)
+                        bs = min(MAX_BATCH_TEXTS, tuned['tuned_text_batch']) if (mode == 'turbo' and device == 'cuda') else min(tuned['tuned_text_batch'], 32 if device == 'cuda' else 16)
+                        vectors = _encode_with_oom_backoff(
+                            lambda batch, batch_size: model.encode_texts('document', batch, batch_size=batch_size),
+                            texts, bs, device, torch)
                         response = {'vectors':[v.tolist() if hasattr(v, 'tolist') else list(v) for v in vectors],
                                     'elapsed_ms':round((time.perf_counter()-started)*1000,1),
                                     'peak_memory_mib':round(torch.cuda.max_memory_allocated()/1024**2,1) if device=='cuda' else 0,
                                     'auto_tune':tuned}
                     elif operation == 'image_batch':
                         if 'cover' not in profile.modalities: raise ValueError('Unsupported modality')
-                        images_b64 = request.get('images')
+                        images_items = request.get('images')
                         mode = request.get('mode', 'normal')
                         if mode not in ('normal', 'turbo'): raise ValueError('Invalid batch mode')
-                        if (type(images_b64) is not list or not 1 <= len(images_b64) <= MAX_BATCH_IMAGES
-                                or any(not isinstance(item, str) for item in images_b64)):
+                        if (type(images_items) is not list or not 1 <= len(images_items) <= MAX_BATCH_IMAGES
+                                or any(not isinstance(item, (str, dict)) for item in images_items)):
                             raise ValueError('Invalid image batch')
                         tuned = ensure_auto_tune()
-                        bs = tuned['tuned_image_batch'] if mode == 'turbo' else min(tuned['tuned_image_batch'], 4)
-                        if len(images_b64) > 1:
+                        bs = tuned['tuned_image_batch'] if mode == 'turbo' else min(tuned['tuned_image_batch'], 16 if device == 'cuda' else 4)
+                        if len(images_items) > 1:
                             if mode == 'turbo':
-                                decoded = list(executor.map(lambda s: _decode_image_b64(s, Image, ImageOps), images_b64))
+                                decoded = list(executor.map(lambda item: _decode_image_item(item, Image, ImageOps), images_items))
                             else:
-                                sem = threading.Semaphore(2)
-                                def _dec_limited(s):
+                                sem = threading.Semaphore(min(4, os.cpu_count() or 2))
+                                def _dec_limited(item):
                                     with sem:
-                                        return _decode_image_b64(s, Image, ImageOps)
-                                decoded = list(executor.map(_dec_limited, images_b64))
+                                        return _decode_image_item(item, Image, ImageOps)
+                                decoded = list(executor.map(_dec_limited, images_items))
                         else:
-                            decoded = [_decode_image_b64(images_b64[0], Image, ImageOps)]
+                            decoded = [_decode_image_item(images_items[0], Image, ImageOps)]
                         valid = [(idx, im) for idx, im in enumerate(decoded) if im is not None]
-                        out = [None] * len(images_b64)
+                        out = [None] * len(images_items)
                         try:
                             if valid:
                                 valid_imgs = [im for _, im in valid]
-                                try:
-                                    vectors = model.encode_images(valid_imgs, batch_size=bs)
-                                except Exception as ex:
-                                    if not _is_oom(ex): raise
-                                    if device == 'cuda': torch.cuda.empty_cache()
-                                    vectors = model.encode_images(valid_imgs, batch_size=1)
+                                vectors = _encode_with_oom_backoff(model.encode_images, valid_imgs, bs, device, torch)
                                 for (idx, _), vec in zip(valid, vectors):
                                     out[idx] = vec.tolist() if hasattr(vec, 'tolist') else list(vec)
                         finally:

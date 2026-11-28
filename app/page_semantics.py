@@ -1,9 +1,11 @@
 """Explicit, bounded book-page embeddings; no OCR or source-media writes."""
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import itertools
 import math
 import operator
+import os
 import re
 import secrets
 import sys
@@ -12,7 +14,7 @@ import time
 import traceback
 
 import native_accel
-from ai_process import AIUnavailable
+from ai_process import AIUnavailable, prepare_rgb_image
 from ai_vectors import normalized
 from page_index import PageIndex, identifier, token
 from previews import ReaderChanged, PreviewBusyError, PreviewUnavailable
@@ -365,8 +367,8 @@ class PageVectors:
             ai._last_activity = time.monotonic()
             with ai.guard: ai.store.save_state(state)
 
-    def _publish_range(self, pages, state, item_id, revision, *, save_progress=True, skip_unavailable=False):
-        """Caller owns shared inference lock; publish one <=16-page range atomically."""
+    def _publish_range(self, pages, state, item_id, revision, *, save_progress=True, skip_unavailable=False, max_pages=MAX_PAGES, prefetched_payloads=None):
+        """Caller owns shared inference lock; publish one page range atomically."""
         ai = self.ai
         if ai.cancel.is_set(): raise InterruptedError()
         with ai.store.connect() as db:
@@ -384,7 +386,11 @@ class PageVectors:
         inferred_blobs = {}
         skipped_ids = set()
         if use_batch:
-            payloads = self.index.inputs(item_id, [p['page_id'] for p in to_infer], revision, skip_unavailable=skip_unavailable)
+            if prefetched_payloads is not None:
+                payloads = prefetched_payloads
+            else:
+                payloads = self.index.inputs(item_id, [p['page_id'] for p in to_infer], revision,
+                                             skip_unavailable=skip_unavailable, max_pages=max_pages)
             valid_pairs = []
             for p in to_infer:
                 payload = payloads.get(p['page_id'])
@@ -394,14 +400,31 @@ class PageVectors:
                     valid_pairs.append((p, payload['data']))
             if valid_pairs:
                 if ai.cancel.is_set(): raise InterruptedError()
-                encoded_list = ai.encoder.encode_batch(
-                    'image', [d for _, d in valid_pairs], mode=getattr(ai, '_index_mode', 'normal'))
-                for (p, _), encoded in zip(valid_pairs, encoded_list):
-                    if encoded is None:
-                        skipped_ids.add(p['page_id'])
+                mode = getattr(ai, '_index_mode', 'normal')
+                if getattr(ai.encoder, 'supports_prepared_rgb', False):
+                    if len(valid_pairs) > 1:
+                        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 4)) as prep_pool:
+                            prepared_list = list(prep_pool.map(prepare_rgb_image, [d for _, d in valid_pairs]))
                     else:
-                        vector = normalized(encoded, ai.profile.dimension)
-                        inferred_blobs[p['page_id']] = array('f', vector).tobytes()
+                        prepared_list = [prepare_rgb_image(valid_pairs[0][1])]
+                    prepared_pairs = []
+                    for (p, _), prepared in zip(valid_pairs, prepared_list):
+                        if prepared is None:
+                            skipped_ids.add(p['page_id'])
+                        else:
+                            prepared_pairs.append((p, prepared))
+                else:
+                    prepared_pairs = valid_pairs
+                if prepared_pairs:
+                    if ai.cancel.is_set(): raise InterruptedError()
+                    encoded_list = ai.encoder.encode_batch(
+                        'image', [d for _, d in prepared_pairs], mode=mode)
+                    for (p, _), encoded in zip(prepared_pairs, encoded_list):
+                        if encoded is None:
+                            skipped_ids.add(p['page_id'])
+                        else:
+                            vector = normalized(encoded, ai.profile.dimension)
+                            inferred_blobs[p['page_id']] = array('f', vector).tobytes()
         for p in pages:
             if ai.cancel.is_set(): raise InterruptedError()
             raw_bytes = cached.get(p['page_id'])
@@ -485,11 +508,39 @@ class PageVectors:
         if not missing:
             return False
         local_state = {'scope': scope, 'processed': 0, 'total': len(missing), 'reused': 0, 'skipped': 0}
-        for offset in range(0, len(missing), MAX_PAGES):
-            if ai.cancel.is_set():
-                raise InterruptedError()
-            chunk = missing[offset:offset + MAX_PAGES]
-            self._publish_range(chunk, local_state, item_id, revision, save_progress=False, skip_unavailable=True)
+        mode = getattr(ai, '_index_mode', 'normal')
+        chunk_size = 64 if mode == 'turbo' else MAX_PAGES
+        chunks = [missing[offset:offset + chunk_size] for offset in range(0, len(missing), chunk_size)]
+        use_prefetch = (len(chunks) > 1 and mode == 'turbo'
+                        and getattr(self.index.input, '__func__', None) is PageIndex.input
+                        and hasattr(ai.encoder, 'encode_batch')
+                        and not ai._index_pause_ms)
+        if not use_prefetch:
+            for chunk in chunks:
+                if ai.cancel.is_set():
+                    raise InterruptedError()
+                self._publish_range(chunk, local_state, item_id, revision,
+                                    save_progress=False, skip_unavailable=True, max_pages=chunk_size)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+                next_future = None
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        if ai.cancel.is_set():
+                            raise InterruptedError()
+                        prefetched = next_future.result() if next_future is not None else None
+                        next_future = None
+                        if idx + 1 < len(chunks) and not ai.cancel.is_set():
+                            next_chunk = chunks[idx + 1]
+                            next_future = prefetch_pool.submit(
+                                self.index.inputs, item_id, [p['page_id'] for p in next_chunk], revision,
+                                skip_unavailable=True, max_pages=chunk_size)
+                        self._publish_range(chunk, local_state, item_id, revision,
+                                            save_progress=False, skip_unavailable=True,
+                                            max_pages=chunk_size, prefetched_payloads=prefetched)
+                finally:
+                    if next_future is not None:
+                        next_future.cancel()
         return True
 
     def rank(self, rows, query, *, check=None):

@@ -1,10 +1,12 @@
 """Small, resumable semantic-search slice; source media remain read-only."""
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, closing
 import hashlib
 import json
 import math
 import operator
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -12,7 +14,7 @@ import threading
 import time
 import traceback
 import native_accel
-from ai_process import AIUnavailable
+from ai_process import AIUnavailable, prepare_rgb_image
 from ai_profiles import DEFAULT_PROFILE
 from runtime_paths import runtime_verification_status
 from ai_vectors import normalized
@@ -25,7 +27,8 @@ from inference_ownership import InferenceOwnership
 from search_terms import normalize, normalize_tags
 from ai_result_groups import boundary
 from ai_score_spool import ScoreSpool, ScoreSpoolError, SearchCancelled
-from previews import PreviewReader, PreviewUnavailable, PreviewBusyError, ReaderChanged
+from previews import PreviewReader, PreviewUnavailable, PreviewBusyError, ReaderChanged, _strip_extended_prefix
+from storage_lease import win_long_path
 from search_requests import SearchRequests
 from index_continuation import IndexContinuation, JOB as CONTINUATION_JOB, public_state
 from tag_semantics import PendingTagVectors
@@ -363,7 +366,7 @@ class AISearch:
         self.profile=getattr(encoder,'profile',DEFAULT_PROFILE)
         self.pending_tags=PendingTagVectors(self)
         self.store=VectorStore(store_path or self.profile.store_path(catalog.path),self.profile,writer_fence=getattr(catalog,'writer_fence',None))
-        self.previews=PreviewReader(catalog)
+        self.previews=PreviewReader(catalog,max_slots=8)
         self.pages=PageVectors(self)
         self.audio_speech=AudioSpeechVectors(self)
         self.audio_acoustics=AudioAcousticVectors(self)
@@ -770,6 +773,7 @@ class AISearch:
         def save_progress():
             with self.guard:
                 self.store.save_state({**saved(),'state':'cancelling' if self.cancel.is_set() else 'running'})
+        io_pool=None
         try:
             with self.inference:
                 if continuing and state['continuation'].get('version')==2:
@@ -781,6 +785,9 @@ class AISearch:
                 else:
                     batch_iter=()
                 want_all_pages=bool(scope and scope.get('book_pages')=='all_pages' and 'cover' in self.profile.modalities)
+                use_prepared_rgb=bool(getattr(self.encoder,'supports_prepared_rgb',False))
+                use_fast_cover=getattr(self.previews.read_cover,'__func__',None) is PreviewReader.read_cover
+                root_cache={}
                 for chunk_idx,batch in batch_iter:
                     if self.cancel.is_set():break
                     if continuing:
@@ -792,7 +799,6 @@ class AISearch:
                     rows=self._current_rows(batch,scope)
                     pending=self.pending_tags.snapshots(list(rows))
                     if hasattr(self.encoder,'encode_batch') and not self._index_pause_ms:
-                        from concurrent.futures import ThreadPoolExecutor
                         present_rows=[]
                         for item_id in batch:
                             row=rows.get(item_id)
@@ -823,13 +829,96 @@ class AISearch:
                         if not work_rows:
                             save_progress()
                             continue
+                        if io_pool is None:
+                            io_pool=ThreadPoolExecutor(max_workers=min(6,os.cpu_count() or 4))
+
+                        def _read_and_prepare_cover(iid,loc_row,rc_snapshot):
+                            if self.cancel.is_set():
+                                return None
+                            for attempt in range(2):
+                                try:
+                                    if use_fast_cover:
+                                        src,_=self.previews.read_cover(iid,row=loc_row,row_loaded=True,root_cache=dict(rc_snapshot))
+                                    elif hasattr(self.previews,'read_cover'):
+                                        src,_=self.previews.read_cover(iid)
+                                    else:
+                                        src,_=self.previews.read(iid)
+                                    return prepare_rgb_image(src) if (use_prepared_rgb and src is not None) else src
+                                except PreviewBusyError:
+                                    if attempt==0 and not self.cancel.is_set():
+                                        time.sleep(0.01)
+                                        continue
+                                    return None
+                                except (PreviewUnavailable,OSError):
+                                    return None
+
+                        def _read_and_prepare_video(vid):
+                            if self.cancel.is_set():
+                                return []
+                            try:
+                                extracted=self.previews.video_representative_frames(vid) if hasattr(self.previews,'video_representative_frames') else [(0,self.previews.read(vid)[0])]
+                            except (PreviewUnavailable,OSError):
+                                return []
+                            if not use_prepared_rgb:
+                                return list(extracted)
+                            out_frames=[]
+                            for at_ms,frame_png in extracted:
+                                prepared=prepare_rgb_image(frame_png)
+                                if prepared is not None:
+                                    out_frames.append((at_ms,prepared))
+                            return out_frames
+
+                        def _start_visual_prefetch(target_rows):
+                            if 'cover' not in self.profile.modalities:
+                                return None
+                            unfresh=[r for r in target_rows if r['id'] not in fresh_set]
+                            if not unfresh:
+                                return None
+                            cover_rows=[r for r in unfresh if r['kind'] in ('image','book','archive')]
+                            video_rows=[r for r in unfresh if r['kind']=='video']
+                            if not cover_rows and not video_rows:
+                                return None
+                            loc_rows={}
+                            if cover_rows and use_fast_cover:
+                                loc_rows=self.previews.load_location_rows([r['id'] for r in cover_rows])
+                                for loc in loc_rows.values():
+                                    rpath=loc['path']
+                                    if rpath not in root_cache:
+                                        try:
+                                            rp=Path(rpath)
+                                            rc=(*reversed(rp.parents),rp)
+                                            root_cache[rpath]=(rp,rc,_strip_extended_prefix(win_long_path(rp).resolve(strict=True)))
+                                        except OSError:
+                                            pass
+                            rc_snapshot=dict(root_cache)
+                            cover_futs=[io_pool.submit(_read_and_prepare_cover,r['id'],loc_rows.get(r['id']),rc_snapshot) for r in cover_rows]
+                            video_futs=[io_pool.submit(_read_and_prepare_video,vr['id']) for vr in video_rows]
+                            return (cover_rows,cover_futs,video_rows,video_futs)
+
+                        def _cancel_prefetch(pref):
+                            if pref is None:
+                                return
+                            _,c_futs,_,v_futs=pref
+                            for fut in (*c_futs,*v_futs):
+                                fut.cancel()
+
+                        def _slice_sub_batch(pos):
+                            step=64 if self._index_mode=='turbo' else 16
+                            return work_rows[pos:pos+step]
+
                         sub_offset=0
-                        while sub_offset<len(work_rows):
-                            if self.cancel.is_set():break
+                        cur_sub_rows=_slice_sub_batch(sub_offset)
+                        sub_offset+=len(cur_sub_rows)
+                        cur_prefetch=_start_visual_prefetch(cur_sub_rows) if cur_sub_rows else None
+                        while cur_sub_rows:
+                            if self.cancel.is_set():
+                                _cancel_prefetch(cur_prefetch)
+                                break
+                            sub_rows=cur_sub_rows
                             mode=self._index_mode
-                            sub_step=32 if mode=='turbo' else 8
-                            sub_rows=work_rows[sub_offset:sub_offset+sub_step]
-                            sub_offset+=len(sub_rows)
+                            next_sub_rows=_slice_sub_batch(sub_offset) if sub_offset<len(work_rows) and not self.cancel.is_set() else []
+                            sub_offset+=len(next_sub_rows)
+                            next_prefetch=None
                             unfresh_rows=[r for r in sub_rows if r['id'] not in fresh_set]
                             committed_ids=set();stale_ids=set();contract_skipped_ids=set()
                             if unfresh_rows:
@@ -842,58 +931,49 @@ class AISearch:
                                     encoded_texts=self.encoder.encode_batch('document',doc_inputs,mode=mode)
                                     for r,vec in zip(need_text_rows,encoded_texts):
                                         text_vecs[r['id']]=vec
-                                if self.cancel.is_set():break
+                                if self.cancel.is_set():
+                                    _cancel_prefetch(cur_prefetch)
+                                    break
                                 cover_vecs={};video_frames_by_id={}
-                                if 'cover' in self.profile.modalities:
-                                    cover_rows=[r for r in unfresh_rows if r['kind'] in ('image','book','archive')]
-                                    def _read_cover(iid):
-                                        try:
-                                            src,_=self.previews.read_cover(iid) if hasattr(self.previews,'read_cover') else self.previews.read(iid)
-                                            return src
-                                        except PreviewBusyError:
-                                            time.sleep(0.01)
-                                            try:
-                                                src,_=self.previews.read_cover(iid) if hasattr(self.previews,'read_cover') else self.previews.read(iid)
-                                                return src
-                                            except (PreviewUnavailable,OSError):
-                                                return None
-                                        except (PreviewUnavailable,OSError):
-                                            return None
-                                    if cover_rows:
-                                        if mode=='turbo' and len(cover_rows)>1:
-                                            with ThreadPoolExecutor(max_workers=2) as cover_pool:
-                                                cover_bytes=list(cover_pool.map(_read_cover,[r['id'] for r in cover_rows]))
-                                        else:
-                                            cover_bytes=[_read_cover(r['id']) for r in cover_rows]
-                                        if self.cancel.is_set():break
-                                        valid_covers=[(r['id'],data) for r,data in zip(cover_rows,cover_bytes) if data is not None]
-                                        if valid_covers:
-                                            encoded_covers=self.encoder.encode_batch('image',[data for _,data in valid_covers],mode=mode)
-                                            for (cid,_),vec in zip(valid_covers,encoded_covers):
-                                                if vec is not None:
-                                                    cover_vecs[cid]=vec
-                                    video_rows=[r for r in unfresh_rows if r['kind']=='video']
+                                if cur_prefetch is not None:
+                                    cover_rows,cover_futs,video_rows,video_futs=cur_prefetch
+                                    cover_items=[fut.result() for fut in cover_futs]
+                                    video_extracted=[fut.result() for fut in video_futs]
+                                    if self.cancel.is_set():
+                                        break
+                                    # Overlap disk read + Pillow decode of next sub-batch with GPU image inference of current sub-batch.
+                                    if next_sub_rows:
+                                        next_prefetch=_start_visual_prefetch(next_sub_rows)
+                                    valid_covers=[(r['id'],data) for r,data in zip(cover_rows,cover_items) if data is not None]
+                                    if valid_covers:
+                                        encoded_covers=self.encoder.encode_batch('image',[data for _,data in valid_covers],mode=mode)
+                                        for (cid,_),vec in zip(valid_covers,encoded_covers):
+                                            if vec is not None:
+                                                cover_vecs[cid]=vec
                                     if video_rows:
                                         frame_requests=[]
-                                        for vr in video_rows:
-                                            if self.cancel.is_set():break
+                                        for vr,extracted in zip(video_rows,video_extracted):
                                             vid=vr['id']
-                                            try:
-                                                extracted=self.previews.video_representative_frames(vid) if hasattr(self.previews,'video_representative_frames') else [(0,self.previews.read(vid)[0])]
-                                                for at_ms,frame_png in extracted:
-                                                    frame_requests.append((vid,at_ms,frame_png))
-                                            except (PreviewUnavailable,OSError):
-                                                pass
-                                        if self.cancel.is_set():break
+                                            for at_ms,frame_item in extracted:
+                                                frame_requests.append((vid,at_ms,frame_item))
+                                        if self.cancel.is_set():
+                                            _cancel_prefetch(next_prefetch)
+                                            break
                                         if frame_requests:
                                             encoded_frames=self.encoder.encode_batch('image',[fp for _,_,fp in frame_requests],mode=mode)
-                                            if self.cancel.is_set():break
+                                            if self.cancel.is_set():
+                                                _cancel_prefetch(next_prefetch)
+                                                break
                                             for (vid,at_ms,_),vec in zip(frame_requests,encoded_frames):
                                                 if vec is not None:
                                                     video_frames_by_id.setdefault(vid,[]).append((at_ms,vec))
                                             for vid,vlist in video_frames_by_id.items():
                                                 if vlist:cover_vecs[vid]=vlist[0][1]
-                                if self.cancel.is_set():break
+                                elif next_sub_rows and not self.cancel.is_set():
+                                    next_prefetch=_start_visual_prefetch(next_sub_rows)
+                                if self.cancel.is_set():
+                                    _cancel_prefetch(next_prefetch)
+                                    break
                                 with self.catalog._guard if continuing else nullcontext():
                                     if continuing:
                                         if self.cancel.is_set():raise InterruptedError()
@@ -918,6 +998,10 @@ class AISearch:
                                         committed_ids.add(iid)
                                     if to_commit:
                                         self.store.put_many(to_commit)
+                            else:
+                                _cancel_prefetch(cur_prefetch)
+                                if next_sub_rows and not self.cancel.is_set():
+                                    next_prefetch=_start_visual_prefetch(next_sub_rows)
                             newly_indexed_ids=[];did_infer_ids=set()
                             for r in sub_rows:
                                 if self.cancel.is_set():break
@@ -961,6 +1045,11 @@ class AISearch:
                                         elif item_id not in did_infer_ids:
                                             state['reused']+=1
                             save_progress()
+                            if self.cancel.is_set():
+                                _cancel_prefetch(next_prefetch)
+                                break
+                            cur_sub_rows=next_sub_rows
+                            cur_prefetch=next_prefetch
                         continue
                     fresh_set=self.store.fresh_ids(list(rows.values()))
                     for item_id in batch:
@@ -1074,6 +1163,8 @@ class AISearch:
             traceback.print_exc(file=sys.stderr); sys.stderr.flush()
             state['state']='failed';state['error']='AI索引を作成できませんでした（'+type(ex).__name__+'）。ローカルログを確認してください。'
         finally:
+            if io_pool is not None:
+                io_pool.shutdown(wait=True,cancel_futures=True)
             # Covers both actual inference and cached rebuilds.
             self._last_activity=time.monotonic()
             with self.guard:self.store.save_state(saved())

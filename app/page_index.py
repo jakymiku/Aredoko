@@ -199,10 +199,12 @@ class PageIndex:
                 raise ReaderChanged('Page identity changed; refresh evidence')
             return payload
 
-    def inputs(self, item_id, page_ids, revision, *, skip_unavailable=False):
+    def inputs(self, item_id, page_ids, revision, *, skip_unavailable=False, max_pages=16):
         identifier(item_id)
         token(revision)
-        if (type(page_ids) is not list or not 1 <= len(page_ids) <= 16
+        if type(max_pages) is not int or not 1 <= max_pages <= 64:
+            raise ValueError('Invalid max_pages limit')
+        if (type(page_ids) is not list or not 1 <= len(page_ids) <= max_pages
                 or any(type(p) is not str for p in page_ids)
                 or len(set(page_ids)) != len(page_ids)):
             raise ValueError('Invalid page selection')
@@ -223,7 +225,8 @@ class PageIndex:
                 num_by_id = {r['page_id']: r['page'] for r in rows}
             if len(num_by_id) != len(page_ids):
                 raise KeyError('Page unavailable')
-            raw = self.previews.page_inputs(item_id, [num_by_id[pid] for pid in page_ids], revision, skip_unavailable=skip_unavailable)
+            raw = self.previews.page_inputs(item_id, [num_by_id[pid] for pid in page_ids], revision,
+                                            skip_unavailable=skip_unavailable, max_pages=max_pages)
             result = {}
             for pid in page_ids:
                 payload = raw.get(num_by_id[pid])

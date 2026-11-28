@@ -238,9 +238,29 @@ class PreviewReader:
         return self._read(item_id, operation='page', page=page, revision=revision, original=True,
                           conditional=True, if_none_match=if_none_match)
 
-    def read_cover(self, item_id):
+    def read_cover(self, item_id, *, row=None, row_loaded=False, root_cache=None):
         """Bounded cover/representative-frame bytes for AI visual indexing."""
-        return self._read(item_id, operation='cover_input')
+        return self._read(item_id, operation='cover_input', row=row, row_loaded=row_loaded, root_cache=root_cache)
+
+    def load_location_rows(self, item_ids):
+        """Batch-load active location metadata for multiple items in minimal queries."""
+        ids = [int(iid) for iid in item_ids if type(iid) is int and 1 <= iid <= 9223372036854775807]
+        if not ids:
+            return {}
+        out = {}
+        with self.catalog.connect() as db:
+            for offset in range(0, len(ids), 256):
+                chunk = ids[offset:offset + 256]
+                marks = ','.join('?' for _ in chunk)
+                rows = db.execute(
+                    'SELECT m.item_id AS _item_id, l.*, r.path, r.excludes_json FROM item_locations m '
+                    'JOIN library_locations l ON l.id=m.location_id '
+                    'JOIN library_roots r ON r.id=l.root_id WHERE m.item_id IN (' + marks + ') AND r.enabled=1',
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out.setdefault(row['_item_id'], row)
+        return out
 
     def video_representative_frames(self, item_id):
         """Extract up to 4 time-coded representative PNG frames (at_ms, png_bytes) for video AI indexing."""
@@ -455,11 +475,13 @@ class PreviewReader:
             raise ValueError('Invalid reader revision')
         return self._read(item_id, operation='page_input', page=page, revision=revision)
 
-    def page_inputs(self, item_id, pages, revision, *, skip_unavailable=False):
-        """Read up to 16 checked pages in one open archive/folder pass."""
+    def page_inputs(self, item_id, pages, revision, *, skip_unavailable=False, max_pages=16, root_cache=None):
+        """Read up to max_pages checked pages in one open archive/folder pass."""
         if type(item_id) is not int or not 1 <= item_id <= 9223372036854775807:
             raise PreviewUnavailable('Invalid item')
-        if (type(pages) is not list or not 1 <= len(pages) <= 16
+        if type(max_pages) is not int or not 1 <= max_pages <= 64:
+            raise ValueError('Invalid max_pages limit')
+        if (type(pages) is not list or not 1 <= len(pages) <= max_pages
                 or any(type(p) is not int or not 0 <= p < 10000 for p in pages)
                 or len(set(pages)) != len(pages)):
             raise ValueError('Invalid reader page')
@@ -483,7 +505,7 @@ class PreviewReader:
                     raise
                 except OSError as error:
                     raise ReaderChanged('Folder book changed') from error
-            source, initial = _safe_path(row['path'], row['relative_path'], return_info=True)
+            source, initial = _safe_path(row['path'], row['relative_path'], root_cache=root_cache, return_info=True)
             suffix = source.suffix.casefold()
             if suffix not in IMAGE_MIME and suffix not in ('.cbz', '.zip'):
                 raise PreviewUnavailable('Tagging requires an image, CBZ or ZIP')

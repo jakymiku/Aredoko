@@ -1,5 +1,7 @@
 """Bounded private subprocess protocol; no external inference endpoint."""
 import base64
+from collections import namedtuple
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 from ai_profiles import DEFAULT_PROFILE, REVISION
 from runtime_paths import worker_command
@@ -15,6 +18,33 @@ from ai_vectors import normalized
 from inference_errors import STARTUP_ERRORS
 PROFILE = DEFAULT_PROFILE.key
 class AIUnavailable(RuntimeError): pass
+
+
+PreparedRGBImage = namedtuple('PreparedRGBImage', ('width', 'height', 'zrgb'))
+
+
+def prepare_rgb_image(data):
+    """Lossless EXIF+RGB+768px preprocessing matching ai_worker._decode_image_b64 bit-for-bit."""
+    if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) > 8 * 1024 * 1024:
+        return None
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return bytes(data)
+    try:
+        with Image.open(io.BytesIO(data)) as original:
+            if not 0 < original.width * original.height <= 16_000_000:
+                return None
+            image = ImageOps.exif_transpose(original).convert('RGB')
+            try:
+                image.thumbnail((768, 768))
+                w, h = image.size
+                zrgb = zlib.compress(image.tobytes(), 1)
+                return PreparedRGBImage(w, h, zrgb)
+            finally:
+                image.close()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 class AIWorkerUnavailable(AIUnavailable):
@@ -30,6 +60,8 @@ def worker_failure(result):
         return AIWorkerUnavailable(code)
     return AIUnavailable('AI inference failed')
 class EncoderProcess:
+    supports_prepared_rgb = True
+
     def __init__(self, python, model, profile=DEFAULT_PROFILE, *, gpu_budget_mib=None, budget_if_cuda=False):
         if gpu_budget_mib is not None and (type(gpu_budget_mib) is not int or not 256<=gpu_budget_mib<=65536):
             raise ValueError('Invalid worker GPU budget')
@@ -64,8 +96,8 @@ class EncoderProcess:
                 fault.set();return False
         try:
             while True:
-                line = process.stdout.readline(4 * 1024 * 1024 + 1)
-                if not line or len(line)>4 * 1024 * 1024:
+                line = process.stdout.readline(32 * 1024 * 1024 + 1)
+                if not line or len(line)>32 * 1024 * 1024:
                     deliver({'error':'Worker stopped'})
                     return
                 if not deliver(json.loads(line)):return
@@ -172,7 +204,7 @@ class EncoderProcess:
             out = [None] * len(values)
             try:
                 if operation == 'document':
-                    step = 64 if mode == 'turbo' else 16
+                    step = 128 if mode == 'turbo' else 32
                     for offset in range(0, len(values), step):
                         chunk = values[offset:offset + step]
                         req = {'operation': 'document_batch', 'texts': chunk, 'mode': mode}
@@ -188,28 +220,42 @@ class EncoderProcess:
                             except (TypeError, ValueError) as ex:
                                 self._stop(); raise AIUnavailable('Invalid embedding from worker') from ex
                 else:
-                    # Skip >8 MiB locally, and keep each wire batch <=16 images and <=16 MiB raw bytes.
-                    max_raw = 16 * 1024 * 1024
+                    # Skip oversized inputs locally; keep each wire batch <=64 (turbo) / <=32 (normal) and <=128 MiB raw bytes.
+                    max_images = 64 if mode == 'turbo' else 32
+                    max_raw = 128 * 1024 * 1024
                     pos = 0
                     while pos < len(values):
                         chunk_indices = []
-                        chunk_b64 = []
+                        chunk_items = []
                         chunk_bytes = 0
-                        while pos < len(values) and len(chunk_indices) < 16:
-                            raw = values[pos]
-                            if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) > 8 * 1024 * 1024:
+                        while pos < len(values) and len(chunk_indices) < max_images:
+                            item = values[pos]
+                            if isinstance(item, PreparedRGBImage):
+                                if (type(item.width) is not int or type(item.height) is not int
+                                        or not 1 <= item.width <= 768 or not 1 <= item.height <= 768
+                                        or not isinstance(item.zrgb, (bytes, bytearray, memoryview))
+                                        or len(item.zrgb) > 8 * 1024 * 1024):
+                                    pos += 1
+                                    continue
+                                item_len = len(item.zrgb)
+                                if chunk_indices and chunk_bytes + item_len > max_raw:
+                                    break
+                                wire_item = {'w': item.width, 'h': item.height, 'zrgb': base64.b64encode(item.zrgb).decode('ascii')}
+                            elif isinstance(item, (bytes, bytearray, memoryview)) and len(item) <= 8 * 1024 * 1024:
+                                item_len = len(item)
+                                if chunk_indices and chunk_bytes + item_len > max_raw:
+                                    break
+                                wire_item = base64.b64encode(item).decode('ascii')
+                            else:
                                 pos += 1
                                 continue
-                            raw_len = len(raw)
-                            if chunk_indices and chunk_bytes + raw_len > max_raw:
-                                break
                             chunk_indices.append(pos)
-                            chunk_b64.append(base64.b64encode(raw).decode('ascii'))
-                            chunk_bytes += raw_len
+                            chunk_items.append(wire_item)
+                            chunk_bytes += item_len
                             pos += 1
                         if not chunk_indices:
                             continue
-                        req = {'operation': 'image_batch', 'images': chunk_b64, 'mode': mode}
+                        req = {'operation': 'image_batch', 'images': chunk_items, 'mode': mode}
                         self.process.stdin.write(json.dumps(req, ensure_ascii=False) + '\n')
                         self.process.stdin.flush()
                         result = self._response(timeout=300)
