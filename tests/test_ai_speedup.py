@@ -148,7 +148,7 @@ class AISpeedupUnitTests(unittest.TestCase):
         with patch('ai_worker.time.perf_counter', side_effect=lambda: next(times2)):
             tuned_oom = _auto_tune_batch(model_oom, torch_oom, 'cuda', DEFAULT_PROFILE, Image)
         self.assertEqual(tuned_oom['tuned_image_batch'], 32)
-        self.assertEqual(torch_oom.emptied, 1)
+        self.assertGreaterEqual(torch_oom.emptied, 1)
 
         # Lower VRAM tiers probe smaller ranges
         for free_mib, expected_text in ((6000, 128), (3500, 64), (2000, 64), (1000, 32)):

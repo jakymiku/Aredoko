@@ -113,10 +113,14 @@ def _auto_tune_batch(model, torch, device, profile, Image):
                     model.encode_images(subset, batch_size=bs)
                     torch.cuda.synchronize()
                     ips = len(subset) / max(1e-6, time.perf_counter() - t0)
-                    if ips > best_ips * 1.03:
+                    if ips > best_ips * 1.02:
                         best_bs, best_ips = bs, ips
-                    elif best_ips > 0.0 and ips < best_ips * 0.95:
+                    elif best_ips > 0.0:
+                        if bs >= 16:
+                            torch.cuda.empty_cache()
                         break
+                    if bs >= 16:
+                        torch.cuda.empty_cache()
                 except Exception as ex:
                     if not _is_oom(ex):
                         raise
