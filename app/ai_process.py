@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 import zlib
 
 from ai_profiles import DEFAULT_PROFILE, REVISION
@@ -21,6 +22,7 @@ class AIUnavailable(RuntimeError): pass
 
 
 PreparedRGBImage = namedtuple('PreparedRGBImage', ('width', 'height', 'zrgb'))
+MAX_AI_IMAGE_PIXELS = 64_000_000
 
 
 def prepare_rgb_image(data):
@@ -32,17 +34,21 @@ def prepare_rgb_image(data):
     except ImportError:
         return bytes(data)
     try:
-        with Image.open(io.BytesIO(data)) as original:
-            if not 0 < original.width * original.height <= 16_000_000:
-                return None
-            image = ImageOps.exif_transpose(original).convert('RGB')
-            try:
-                image.thumbnail((768, 768))
-                w, h = image.size
-                zrgb = zlib.compress(image.tobytes(), 1)
-                return PreparedRGBImage(w, h, zrgb)
-            finally:
-                image.close()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+            if Image.MAX_IMAGE_PIXELS is not None and Image.MAX_IMAGE_PIXELS < MAX_AI_IMAGE_PIXELS:
+                Image.MAX_IMAGE_PIXELS = MAX_AI_IMAGE_PIXELS
+            with Image.open(io.BytesIO(data)) as original:
+                if not 0 < original.width * original.height <= MAX_AI_IMAGE_PIXELS:
+                    return None
+                image = ImageOps.exif_transpose(original).convert('RGB')
+                try:
+                    image.thumbnail((768, 768))
+                    w, h = image.size
+                    zrgb = zlib.compress(image.tobytes(), 1)
+                    return PreparedRGBImage(w, h, zrgb)
+                finally:
+                    image.close()
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 

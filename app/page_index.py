@@ -103,11 +103,13 @@ class PageIndex:
                             (snapshot_id, token(page['page_id']), page['page'], page['mime'], page['size_bytes']))
                 # Physical changes cannot be hidden by the SQLite transaction.
                 # A failure here rolls back entries and the new head together.
+                cur_head = self._head(db, item_id)
                 if self.previews.tag_source(item_id)['revision'] != revision:
                     raise ReaderChanged('Source changed during page indexing')
                 self._cancelled(cancelled)
-                db.execute('INSERT INTO page_heads VALUES(?,?) ON CONFLICT(item_id) '
-                           'DO UPDATE SET snapshot_id=excluded.snapshot_id', (item_id, snapshot_id))
+                if cur_head is None or cur_head['id'] != snapshot_id:
+                    db.execute('INSERT INTO page_heads VALUES(?,?) ON CONFLICT(item_id) '
+                               'DO UPDATE SET snapshot_id=excluded.snapshot_id', (item_id, snapshot_id))
             return {'item_id': item_id, 'source_revision': revision, 'source_kind': manifest['source_kind'],
                     'page_count': len(pages), 'reused': old is not None}
 

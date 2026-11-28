@@ -22,9 +22,11 @@ if str(APP_DIR) not in sys.path:
 
 from ai_process import AIUnavailable, EncoderProcess, PreparedRGBImage, prepare_rgb_image
 from ai_profiles import DEFAULT_PROFILE
+from ai_scope import validate_scope
 from ai_search import AISearch
 from ai_worker import _auto_tune_batch, _decode_image_b64, _decode_image_item, _encode_with_oom_backoff
 from production import ProductionCatalog
+from result_sessions import IndexStamp, ResultSessions
 
 
 def _make_image_bytes(fmt, size, mode='RGB', color=(40, 120, 210), exif_orientation=None):
@@ -76,11 +78,23 @@ class AISpeedupUnitTests(unittest.TestCase):
                 if fast is not None:
                     fast.close()
 
-        # Corrupt / oversized (>8 MiB) / >16 MP / zlib bomb rejection
+        # Corrupt / oversized (>8 MiB) / >64 MP / zlib bomb rejection, while 20 MP succeeds
         self.assertIsNone(prepare_rgb_image(b'not-an-image'))
         self.assertIsNone(prepare_rgb_image(b'x' * (8 * 1024 * 1024 + 1)))
-        huge_png = _make_image_bytes('PNG', (5000, 4000), color=(0, 0, 0))
-        self.assertIsNone(prepare_rgb_image(huge_png))
+        hi_res_png = _make_image_bytes('PNG', (5000, 4000), color=(0, 0, 0))
+        hi_prep = prepare_rgb_image(hi_res_png)
+        self.assertIsInstance(hi_prep, PreparedRGBImage)
+        hi_dec = _decode_image_b64(base64.b64encode(hi_res_png).decode('ascii'), Image, ImageOps)
+        try:
+            self.assertIsNotNone(hi_dec)
+            self.assertEqual((hi_prep.width, hi_prep.height), hi_dec.size)
+        finally:
+            if hi_dec is not None:
+                hi_dec.close()
+
+        over_64mp = _make_image_bytes('PNG', (9000, 8000), color=(0, 0, 0))
+        self.assertIsNone(prepare_rgb_image(over_64mp))
+        self.assertIsNone(_decode_image_b64(base64.b64encode(over_64mp).decode('ascii'), Image, ImageOps))
 
         bomb_payload = zlib.compress(b'\x00' * 4096)
         self.assertIsNone(_decode_image_item({
@@ -321,6 +335,115 @@ class AISpeedupUnitTests(unittest.TestCase):
             self.assertEqual(st3['state'], 'cancelled', st3)
             self.assertGreaterEqual(st3['indexed'], 64)
             self.assertLess(st3['indexed'], 86)
+
+    def test_page_snapshot_refresh_does_not_invalidate_literal_result_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / 'media'
+            media.mkdir()
+            png_bytes = _make_image_bytes('PNG', (64, 64))
+            (media / 'cover.png').write_bytes(png_bytes)
+            with zipfile.ZipFile(media / 'comic.cbz', 'w') as zf:
+                for p in range(4):
+                    zf.writestr(f'{p:02d}.png', png_bytes)
+
+            cat = ProductionCatalog(root / 'catalog.sqlite')
+            self.addCleanup(cat.close)
+            rid = cat.add_root(str(media))
+            cat.start_scan(rid)
+            cat._worker.join(20)
+
+            enc = types.SimpleNamespace(
+                available=True,
+                device='cuda',
+                supports_prepared_rgb=False,
+                profile=replace(DEFAULT_PROFILE, dimension=8),
+                encode=lambda op, v: [float(i == 0) for i in range(8)],
+                encode_batch=lambda op, vs, *, mode='normal': [[float(i == 0) for i in range(8)] for _ in vs],
+                close=lambda: None,
+            )
+            ai = AISearch(cat, enc)
+            self.addCleanup(ai.close)
+            image_stamp = IndexStamp(ai)
+            def stamp_for(conds):
+                m = conds.get('mode')
+                if m == 'page-text':
+                    return cat.page_generation()
+                if m in ('semantic', 'similar', 'pending-proposals-semantic'):
+                    return image_stamp()
+                return None
+
+            sessions = ResultSessions(
+                cat,
+                lambda conds, consume, cancelled: cat.search(limit=120, query=conds['query'], kind=conds['kind'], view=conds['view'], result_sink=consume, cancelled=cancelled),
+                index_stamp=image_stamp,
+                index_stamp_for=stamp_for,
+            )
+            self.addCleanup(sessions.close)
+
+            gen_before = cat.result_generation()
+            page_gen_before = cat.page_generation()
+            sid = 'a' * 32
+            sessions.create(sid, {'mode': 'literal', 'query': '', 'kind': '', 'view': 'all'})
+            ai.start(scope={'root_ids': [rid], 'book_pages': 'all_pages'})
+            ai.worker.join(20)
+            self.assertEqual(ai.status()['state'], 'complete')
+            self.assertEqual(cat.result_generation(), gen_before)
+            self.assertGreater(cat.page_generation(), page_gen_before)
+            r = sessions.read(sid, 0, 60)
+            self.assertEqual(r['total'], 2)
+
+    def test_multi_kind_filter_in_catalog_ai_search_and_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media = root / 'media'
+            media.mkdir()
+            png_bytes = _make_image_bytes('PNG', (64, 64))
+            (media / 'pic.png').write_bytes(png_bytes)
+            with zipfile.ZipFile(media / 'arch.cbz', 'w') as zf:
+                zf.writestr('01.png', png_bytes)
+            (media / 'book.pdf').write_bytes(b'%PDF-1.4\n%%EOF\n')
+            (media / 'clip.mp4').write_bytes(b'ftypmp42' + b'\0' * 64)
+
+            cat = ProductionCatalog(root / 'catalog.sqlite')
+            self.addCleanup(cat.close)
+            rid = cat.add_root(str(media))
+            cat.start_scan(rid)
+            cat._worker.join(20)
+
+            res = cat.search(kind='image,compressed')
+            titles = {item['title'] for item in res['items']}
+            self.assertEqual(titles, {'pic.png', 'arch.cbz'})
+
+            res_bv = cat.search(kind='book,video')
+            self.assertEqual({item['title'] for item in res_bv['items']}, {'book.pdf', 'arch.cbz', 'clip.mp4'})
+
+            scoped = validate_scope({'root_ids': [rid], 'kind': 'compressed,image'})
+            self.assertEqual(scoped['kind'], 'image,compressed')
+            all_six = validate_scope({'root_ids': [rid], 'kind': 'book,image,video,audio,compressed,material'})
+            self.assertEqual(all_six['kind'], '')
+
+            for bad in ('image,image', 'image,unknown', ',image', 'image,'):
+                with self.assertRaises(ValueError):
+                    cat.search(kind=bad)
+                with self.assertRaises(ValueError):
+                    validate_scope({'kind': bad})
+
+            enc = types.SimpleNamespace(
+                available=True,
+                device='cuda',
+                supports_prepared_rgb=False,
+                profile=replace(DEFAULT_PROFILE, dimension=8),
+                encode=lambda op, v: [float(i == 0) for i in range(8)],
+                encode_batch=lambda op, vs, *, mode='normal': [[float(i == 0) for i in range(8)] for _ in vs],
+                close=lambda: None,
+            )
+            ai = AISearch(cat, enc)
+            self.addCleanup(ai.close)
+            ai.start(scope={'root_ids': [rid], 'book_pages': 'cover_only'})
+            ai.worker.join(20)
+            sem = ai.search('test', kind='image,compressed', scope={'root_ids': [rid], 'book_pages': 'cover_only'})
+            self.assertEqual({item['title'] for item in sem['items']}, {'pic.png', 'arch.cbz'})
 
 
 if __name__ == '__main__':

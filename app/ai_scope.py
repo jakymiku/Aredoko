@@ -1,6 +1,6 @@
 """Explicit registered-library scope; no paths, SQL, or model-space changes."""
 from library_index import TYPES
-from media_filters import QUERY_KINDS,kind_clause,normalize_tag_filter,tag_clause
+from media_filters import CANONICAL_KINDS,QUERY_KINDS,kind_clause,normalize_tag_filter,parse_kinds,tag_clause
 from shelves import shelf_clause
 
 MAX_ROOTS = 256
@@ -16,10 +16,15 @@ def validate_scope(value):
                 or len(set(roots)) != len(roots)):
             raise ValueError('Invalid registered root selection')
         roots = sorted(roots)  # Copy before an asynchronous job begins.
-    kind = value.get('kind', '')
+    raw_kind = value.get('kind', '')
     shelf = value.get('shelf')
-    if not isinstance(kind, str) or kind and kind not in QUERY_KINDS:
-        raise ValueError('Invalid scope kind')
+    try:
+        parsed_kinds = set(parse_kinds(raw_kind))
+    except ValueError as error:
+        raise ValueError('Invalid scope kind') from error
+    kind = ','.join(k for k in CANONICAL_KINDS if k in parsed_kinds)
+    if len(parsed_kinds) == len(CANONICAL_KINDS):
+        kind = ''
     if shelf is not None and (not isinstance(shelf, str) or len(shelf) > 80):
         raise ValueError('Invalid scope shelf')
     shelf_clause(shelf,value.get('shelf_ids'))

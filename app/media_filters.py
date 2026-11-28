@@ -1,15 +1,41 @@
 """Query categories are independent of persistent media classifications."""
 from library_index import TYPES
 
-QUERY_KINDS=frozenset(TYPES)|{'compressed'}
+QUERY_KINDS = frozenset(TYPES) | {'compressed'}
+CANONICAL_KINDS = ('book', 'image', 'video', 'audio', 'compressed', 'material')
+
+
+def parse_kinds(kind):
+    """Parse empty string, single kind, or comma-separated unique valid kinds."""
+    if not isinstance(kind, str):
+        raise ValueError('Invalid media filter')
+    if not kind:
+        return ()
+    parts = kind.split(',')
+    if len(parts) > len(QUERY_KINDS) or any(part not in QUERY_KINDS for part in parts) or len(set(parts)) != len(parts):
+        raise ValueError('Invalid media filter')
+    return tuple(parts)
+
 
 def kind_clause(kind):
-    if not isinstance(kind,str) or kind and kind not in QUERY_KINDS:raise ValueError('Invalid media filter')
-    if kind=='compressed':
-        # Retain book=CBZ/PDF/EPUB and legacy archive=ZIP in storage/API rows.
-        # Exact suffix comparison handles upper-case CBZ without wildcard paths.
-        return ["(i.kind='archive' OR (i.kind='book' AND lower(substr(l.relative_path,-4))='.cbz'))"],[]
-    return (['i.kind=?'],[kind]) if kind else ([],[])
+    kinds = parse_kinds(kind)
+    if not kinds:
+        return [], []
+    if len(kinds) == 1:
+        single = kinds[0]
+        if single == 'compressed':
+            # Retain book=CBZ/PDF/EPUB and legacy archive=ZIP in storage/API rows.
+            # Exact suffix comparison handles upper-case CBZ without wildcard paths.
+            return ["(i.kind='archive' OR (i.kind='book' AND lower(substr(l.relative_path,-4))='.cbz'))"], []
+        return ['i.kind=?'], [single]
+    atoms, params = [], []
+    for single in kinds:
+        if single == 'compressed':
+            atoms.append("(i.kind='archive' OR (i.kind='book' AND lower(substr(l.relative_path,-4))='.cbz'))")
+        else:
+            atoms.append('i.kind=?')
+            params.append(single)
+    return ['(' + ' OR '.join(atoms) + ')'], params
 
 
 def normalize_tag_filter(tag):

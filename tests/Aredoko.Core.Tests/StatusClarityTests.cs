@@ -176,5 +176,12 @@ static class StatusClarityTests
         check(baseReadyBooksPending.Step3Status.Contains("内部ページ未作成 8 冊") && !baseReadyBooksPending.Step3Status.StartsWith("✓"), "SettingsDataStatus does not show ready checkmark when inner book pages are remaining");
         var partialPlusBooks = AISearchStatus.SettingsDataStatus("idle", 0, 0, coverageTargetTotal: 100, coverageFreshTotal: 40, bookPagesRemaining: 5, bookTargetTotal: 20);
         check(partialPlusBooks.Step3Status.Contains("未作成 60 件") && partialPlusBooks.Step3Status.Contains("内部ページ 5 冊"), "SettingsDataStatus reports both remaining items and remaining inner book pages");
+
+        // 10. Failed stops and skipped counts remain visible even when partial coverage exists
+        var failedWithCov = AISearchStatus.SettingsDataStatus("failed", 50000, 90000, coverageTargetTotal: 90000, coverageFreshTotal: 50000, jobSkipped: 0, jobError: "SQLite lock");
+        check(failedWithCov.Step3Status.Contains("作成失敗") && failedWithCov.NextHint.Contains("SQLite lock"), "SettingsDataStatus never hides failed build behind coverage");
+        check(AISearchStatus.FolderSummary(true, "failed", 50000, 90000, false, coverageTargetTotal: 90000, coverageFreshTotal: 50000).Contains("作成失敗"), "FolderSummary shows failed stop prominently");
+        var completedWithSkips = AISearchStatus.SettingsDataStatus("complete", 90000, 90000, coverageTargetTotal: 90000, coverageFreshTotal: 89500, jobSkipped: 500);
+        check(completedWithSkips.NextHint.Contains("500 件") && AISearchStatus.FolderSummary(true, "complete", 90000, 90000, false, coverageTargetTotal: 90000, coverageFreshTotal: 89500, jobSkipped: 500).Contains("スキップ 500 件"), "SettingsDataStatus and FolderSummary explain skipped items on completion");
     }
 }

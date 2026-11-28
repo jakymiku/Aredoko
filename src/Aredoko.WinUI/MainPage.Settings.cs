@@ -216,7 +216,8 @@ public sealed partial class MainPage
         var reused=statusData["reused"]?.GetValue<int>()??0;
         var model=statusData["model"]?.GetValue<string>()??"";
         var statusCode=statusData["status_code"]?.GetValue<string>()??"";
-        var errorText=statusData["error"]?.GetValue<string>()??"";
+        var skipped=statusData["skipped"]?.GetValue<int>()??0;
+        var errorText=AppText.TranslateBackend(statusData["error"]?.GetValue<string>()??"");
         if(SettingsAIEnvironmentButton is not null)SettingsAIEnvironmentButton.Style=available?defaultButton:accent;
         if(SettingsAISetupPlanButton is not null)SettingsAISetupPlanButton.Style=defaultButton;
         if(SettingsAISetupRowLabel is not null)SettingsAISetupRowLabel.Text=available?AppText.L("環境の再構成・用途選び：","Reconfigure or switch profile:"):AppText.L("初回セットアップ：","Initial setup:");
@@ -238,7 +239,7 @@ public sealed partial class MainPage
             }
             else
             {
-                var (step3Text,nextHint)=AISearchStatus.SettingsDataStatus(state,processed,total,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal);
+                var (step3Text,nextHint)=AISearchStatus.SettingsDataStatus(state,processed,total,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText);
                 SettingsAIStep3Status.Text=step3Text;
                 SettingsAINextHint.Text=nextHint;
             }
@@ -427,12 +428,15 @@ public sealed partial class MainPage
         var total=statusData["total"]?.GetValue<int>()??0;
         var indexed=statusData["indexed"]?.GetValue<int>()??0;
         var reused=statusData["reused"]?.GetValue<int>()??0;
+        var skipped=statusData["skipped"]?.GetValue<int>()??0;
         var errorText=AppText.TranslateBackend(statusData["error"]?.GetValue<string>()??"");
-        FolderAIStatusText.Text=AISearchStatus.FolderSummary(available,state,processed,total,lastAiScopeInvalid,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal);
+        FolderAIStatusText.Text=AISearchStatus.FolderSummary(available,state,processed,total,lastAiScopeInvalid,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText);
         var detail=lastAiScopeInvalid
             ? (string.IsNullOrWhiteSpace(lastAiScopeInvalidHint)?AppText.L("［⚙ 設定 → AI］で対象範囲を選び直して保存してください。","Open \"⚙ Settings → AI\" to re-save your search scope."):lastAiScopeInvalidHint)
             : state=="failed"&&!string.IsNullOrWhiteSpace(errorText)
             ? errorText
+            : state=="complete"&&skipped>0&&lastAiCovTarget is int covT&&lastAiCovFresh is int covF&&covT>covF
+            ? AppText.L($"前回 {skipped:N0} 件が画像上限超過または読込不可のためスキップされました。","Last run skipped "+$"{skipped:N0} item(s) due to size limits or read errors.")
             : "";
         FolderAIStatusDetail.Text=detail;
         FolderAIStatusDetail.Visibility=string.IsNullOrWhiteSpace(detail)?Visibility.Collapsed:Visibility.Visible;

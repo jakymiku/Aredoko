@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+import warnings
 import zlib
 
 from ai_profiles import DEFAULT_PROFILE, ModelProfile
@@ -16,6 +17,7 @@ from ai_profiles import DEFAULT_PROFILE, ModelProfile
 MAX_WIRE_LINE = 192 * 1024 * 1024
 MAX_BATCH_TEXTS = 128
 MAX_BATCH_IMAGES = 64
+MAX_AI_IMAGE_PIXELS = 64_000_000
 
 
 def _decode_image_b64(raw_b64, Image, ImageOps):
@@ -23,12 +25,16 @@ def _decode_image_b64(raw_b64, Image, ImageOps):
         data = base64.b64decode(raw_b64, validate=True)
         if len(data) > 8 * 1024 * 1024:
             return None
-        with Image.open(io.BytesIO(data)) as original:
-            if not 0 < original.width * original.height <= 16_000_000:
-                return None
-            image = ImageOps.exif_transpose(original).convert('RGB')
-            image.thumbnail((768, 768))
-            return image
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+            if Image.MAX_IMAGE_PIXELS is not None and Image.MAX_IMAGE_PIXELS < MAX_AI_IMAGE_PIXELS:
+                Image.MAX_IMAGE_PIXELS = MAX_AI_IMAGE_PIXELS
+            with Image.open(io.BytesIO(data)) as original:
+                if not 0 < original.width * original.height <= MAX_AI_IMAGE_PIXELS:
+                    return None
+                image = ImageOps.exif_transpose(original).convert('RGB')
+                image.thumbnail((768, 768))
+                return image
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 

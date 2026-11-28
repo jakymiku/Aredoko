@@ -20,7 +20,7 @@ from runtime_paths import runtime_verification_status
 from ai_vectors import normalized
 from ai_ranking import POLICIES,fuse_modalities
 from library_index import TYPES, _excluded
-from media_filters import QUERY_KINDS,kind_clause
+from media_filters import QUERY_KINDS,kind_clause,parse_kinds
 from ai_scope import validate_scope, scope_clause
 from writer_fence import ConnectionWriteFence
 from inference_ownership import InferenceOwnership
@@ -99,7 +99,7 @@ class VectorStore:
             self.save_state({**state,'state':'interrupted','error':'索引作成が中断されました。再実行で保存済み分から続けられます。'})
     @contextmanager
     def connect(self):
-        db=sqlite3.connect(self.path,timeout=10)
+        db=sqlite3.connect(self.path,timeout=30)
         fenced=ConnectionWriteFence(self.writer_fence) if self.writer_fence is not None else None
         if fenced is not None:db.set_authorizer(fenced.authorize)
         try:
@@ -366,7 +366,7 @@ class AISearch:
         self.profile=getattr(encoder,'profile',DEFAULT_PROFILE)
         self.pending_tags=PendingTagVectors(self)
         self.store=VectorStore(store_path or self.profile.store_path(catalog.path),self.profile,writer_fence=getattr(catalog,'writer_fence',None))
-        self.previews=PreviewReader(catalog,max_slots=8)
+        self.previews=PreviewReader(catalog,max_slots=12)
         self.pages=PageVectors(self)
         self.audio_speech=AudioSpeechVectors(self)
         self.audio_acoustics=AudioAcousticVectors(self)
@@ -444,7 +444,8 @@ class AISearch:
         return scope
 
     def _row_query_parts(self,kind='',view='all',scope=None):
-        if not isinstance(kind,str) or kind and kind not in QUERY_KINDS or view not in ('all','favorites','unreviewed','shelf'):
+        parse_kinds(kind)
+        if view not in ('all','favorites','unreviewed','shelf'):
             raise ValueError('Invalid filter')
         scope=self._scope(scope)
         scoped_where,values=scope_clause(scope)
@@ -835,7 +836,7 @@ class AISearch:
                         def _read_and_prepare_cover(iid,loc_row,rc_snapshot):
                             if self.cancel.is_set():
                                 return None
-                            for attempt in range(2):
+                            for attempt in range(5):
                                 try:
                                     if use_fast_cover:
                                         src,_=self.previews.read_cover(iid,row=loc_row,row_loaded=True,root_cache=dict(rc_snapshot))
@@ -845,8 +846,8 @@ class AISearch:
                                         src,_=self.previews.read(iid)
                                     return prepare_rgb_image(src) if (use_prepared_rgb and src is not None) else src
                                 except PreviewBusyError:
-                                    if attempt==0 and not self.cancel.is_set():
-                                        time.sleep(0.01)
+                                    if attempt<4 and not self.cancel.is_set():
+                                        time.sleep(0.01*(attempt+1))
                                         continue
                                     return None
                                 except (PreviewUnavailable,OSError):
@@ -1180,7 +1181,8 @@ class AISearch:
         if result_group not in ('all','leading','other'):raise ValueError('Invalid result group')
         if type(literal_only) is not bool:raise ValueError('Invalid literal evidence filter')
         scope=self._scope(scope)
-        if not isinstance(kind,str) or kind and kind not in QUERY_KINDS or view not in ('all','favorites','unreviewed','shelf'):
+        parse_kinds(kind)
+        if view not in ('all','favorites','unreviewed','shelf'):
             raise ValueError('Invalid filter')
         ranking=self.ranking if ranking is None else ranking
         if ranking not in POLICIES:raise ValueError('Unknown ranking policy')
@@ -1279,7 +1281,8 @@ class AISearch:
             raise ValueError('Invalid origin page')
         if origin_ms is not None and (type(origin_ms) is not int or not 0<=origin_ms<=86_400_000):
             raise ValueError('Invalid origin timestamp')
-        if not isinstance(kind,str) or kind and kind not in QUERY_KINDS or view not in ('all','favorites','unreviewed','shelf'):
+        parse_kinds(kind)
+        if view not in ('all','favorites','unreviewed','shelf'):
             raise ValueError('Invalid filter')
         scope=self._scope(scope)
         if not self.inference.acquire(blocking=False):raise AIBusy('AI索引または検索を処理中です。完了後に類似検索してください。')

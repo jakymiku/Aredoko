@@ -49,7 +49,8 @@ public sealed partial class MainPage : Page
     private string? detailSaveError;
     private bool updatingFavorite;
     private bool ready, populating, saving, dialogOpen, tiles, disposed;
-    private int page, lastKind, lastMode;
+    private int page, lastMode;
+    private string selectedKindFilter="", lastKind="";
     private int[]? selectedSearchRoots;
     private int[]? lastRoots;
     private bool lastLiteralOnly;
@@ -91,7 +92,7 @@ public sealed partial class MainPage : Page
     private CancellationToken? explicitlyCancelledSearch;
     private bool returningFromSimilarity;
     private SearchBookmark? similarityReturn;
-    private sealed record SearchBookmark(string Query,int Kind,int Mode,int[]? Roots,bool LiteralOnly,double? Boundary,int Group,string View,int Page,int Selection,long[]? Shelves,string? Tag=null,int? OriginPage=null,int? OriginMs=null);
+    private sealed record SearchBookmark(string Query,string Kind,int Mode,int[]? Roots,bool LiteralOnly,double? Boundary,int Group,string View,int Page,int Selection,long[]? Shelves,string? Tag=null,int? OriginPage=null,int? OriginMs=null);
 
     public MainPage() {
         InitializeComponent();
@@ -182,7 +183,7 @@ public sealed partial class MainPage : Page
     private Style? ThemeStyle(string key)=>(Resources.TryGetValue(key,out var local)?local:Application.Current.Resources.TryGetValue(key,out var app)?app:null) as Style;
     private static bool SameRoots(IReadOnlyList<int>? a,IReadOnlyList<int>? b)=>
         ReferenceEquals(a,b)||(a is not null&&b is not null&&a.SequenceEqual(b));
-    private bool PendingSearch => !folderHubOpen&&!shelfHubOpen&&!settingsHubOpen&&(Query.Text!=lastQuery||Kind.SelectedIndex!=lastKind||SearchMode.SelectedIndex!=lastMode||!SameRoots(selectedSearchRoots,lastRoots)||(AIMatchedOnly.IsChecked==true)!=lastLiteralOnly||BoundaryValue()!=lastBoundary||AIResultGroup.SelectedIndex!=lastResultGroup);
+    private bool PendingSearch => !folderHubOpen&&!shelfHubOpen&&!settingsHubOpen&&(Query.Text!=lastQuery||selectedKindFilter!=lastKind||SearchMode.SelectedIndex!=lastMode||!SameRoots(selectedSearchRoots,lastRoots)||(AIMatchedOnly.IsChecked==true)!=lastLiteralOnly||BoundaryValue()!=lastBoundary||AIResultGroup.SelectedIndex!=lastResultGroup);
     private bool PendingAutoSearch => PendingSearch && SearchMode.SelectedIndex==lastMode && ((similarityOrigin is not null && Query.Text==lastQuery) || !SearchMethod.FromIndex(SearchMode.SelectedIndex).IsAI);
     private EditorState CurrentCommitted()=>new(string.Join(", ",draftTags),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
     private EditorState Current()=>new(string.Join(", ",EffectiveDraftTags()),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
@@ -511,7 +512,37 @@ public sealed partial class MainPage : Page
         if(!await transitions.WaitAsync(0))return;
         try{if(await ConfirmDiscardAsync())await ConnectAsync();}finally{transitions.Release();}
     }
-    private string KindValue()=>MediaKindFilter.FromIndex(Kind.SelectedIndex);
+    private string KindValue()=>selectedKindFilter;
+
+    private CheckBox?[] KindFilterChecks()=>[KindCheckBook,KindCheckImage,KindCheckVideo,KindCheckAudio,KindCheckCompressed,KindCheckMaterial];
+
+    private string ReadSelectedKindsFromChecks()
+    {
+        var tags=KindFilterChecks().Where(cb=>cb?.IsChecked==true).Select(cb=>cb!.Tag as string??"").Where(t=>t.Length>0);
+        return MediaKindFilter.NormalizeKinds(tags);
+    }
+
+    private void UpdateKindFilterButton()
+    {
+        if(KindFilterButton is null)return;
+        KindFilterButton.Content=MediaKindFilter.FormatButtonLabel(selectedKindFilter);
+        ToolTipService.SetToolTip(KindFilterButton,MediaKindFilter.FormatTooltip(selectedKindFilter));
+    }
+
+    private void SetSelectedKinds(string? kindValue)
+    {
+        var normalized=MediaKindFilter.NormalizeKinds(MediaKindFilter.ParseKinds(kindValue));
+        selectedKindFilter=normalized;
+        var selectedSet=MediaKindFilter.ParseKinds(normalized).ToHashSet(StringComparer.Ordinal);
+        var prev=populating;populating=true;
+        try
+        {
+            foreach(var cb in KindFilterChecks())
+                if(cb is not null)cb.IsChecked=selectedSet.Contains(cb.Tag as string??"");
+        }
+        finally{populating=prev;}
+        UpdateKindFilterButton();
+    }
     private void UpdateLibraryHeading()
     {
         if(folderHubOpen||shelfHubOpen||settingsHubOpen)return;
@@ -538,7 +569,7 @@ public sealed partial class MainPage : Page
         var cancellation=similarityCancellation.Token;var origin=similarityOrigin;
         // Do not allow editing an old record while a different result is loading.
         Editor.IsEnabled=false; Items.IsEnabled=false;
-        var query=Query.Text; var kind=KindValue();var selectedKind=Kind.SelectedIndex;var selectedMode=SearchMode.SelectedIndex;var selectedRoots=selectedSearchRoots?.ToArray();var literalOnly=AIMatchedOnly.IsChecked==true;var boundary=BoundaryValue();var resultGroup=AIResultGroup.SelectedIndex;
+        var query=Query.Text; var kind=KindValue();var selectedKind=kind;var selectedMode=SearchMode.SelectedIndex;var selectedRoots=selectedSearchRoots?.ToArray();var literalOnly=AIMatchedOnly.IsChecked==true;var boundary=BoundaryValue();var resultGroup=AIResultGroup.SelectedIndex;
         try {
             var method=SearchMethod.FromIndex(selectedMode);
             if((origin is not null&&!DirectContentSimilarity||origin is null&&method.IsAI&&!method.IsDirectContent&&!string.IsNullOrWhiteSpace(query))&&aiScope is null)throw new InvalidOperationException(aiScopeError);
@@ -724,7 +755,7 @@ public sealed partial class MainPage : Page
     private string EmptyScopeGuidance()
     {
         if(selectedTagScope is not null)return AppText.L($"タグ「{selectedTagScope}」の作品はありません",$"No items with tag \"{selectedTagScope}\"");
-        if(Kind.SelectedIndex>0)return AppText.L("条件に合う作品はありません","No items match the current filters");
+        if(selectedKindFilter.Length>0)return AppText.L("条件に合う作品はありません","No items match the current filters");
         if(selectedShelfIds is not null)return AppText.L("この棚に作品はありません","No items in this shelf");
         if(selectedSearchRoots is not null)return AppText.L("このフォルダに作品がありません","No items in this folder");
         if(view=="history")return AppText.L("閲覧履歴はまだありません","No browsing history yet");
@@ -973,7 +1004,7 @@ public sealed partial class MainPage : Page
             formatFullMetadata: row => FormatRowMetadata(row, summarizeShelves: false),
             formatFolderLabel: FormatListFolderLabel,
             shelfName: ShelfName,
-            kindIndex: () => Kind.SelectedIndex,
+            kindFilter: () => selectedKindFilter,
             canOpenMedia: static row => ImageViewerPolicy.CanOpen(row) || ArchiveManifest.CanOpen(row) || VideoPlayerPolicy.CanOpen(row) || AudioPlayerPolicy.CanOpen(row),
             openTooltip: ThumbnailOpenTooltip);
         slot.RefreshThumbnail = () => _ = RefreshSlotThumbnailAsync(slot, force: false);
@@ -1130,7 +1161,7 @@ public sealed partial class MainPage : Page
     {
         if (!tiles) return 0;
         var maxHeight = 24.0;
-        var nonDefaultImageCheck = Kind.SelectedIndex is not (0 or 1);
+        var nonDefaultImageCheck = MediaKindFilter.ShowImageTileBadge(selectedKindFilter);
         foreach (var r in rows)
         {
             var h = 22.0;
@@ -1418,7 +1449,7 @@ public sealed partial class MainPage : Page
             // Use the context-menu row, never whichever item happens to be selected.
             similarityReturn??=new(lastQuery,lastKind,lastMode,lastRoots?.ToArray(),lastLiteralOnly,lastBoundary,lastResultGroup,view,page,source.Id,selectedShelfIds?.ToArray(),selectedTagScope,similarityOriginPage,similarityOriginMs);
             similarityOrigin=source;similarityOriginPage=originPage;similarityOriginMs=originMs;directAudioSimilarity=directAudio&&source.Kind=="audio";directVideoSimilarity=directVideo&&source.Kind=="video";directVideoAudioSimilarity=directVideoAudio&&source.Kind=="video";
-            if(DirectContentSimilarity){populating=true;try{Kind.SelectedIndex=directVideoSimilarity||directVideoAudioSimilarity?3:4;SearchMode.SelectedIndex=directVideoAudioSimilarity?9:directVideoSimilarity?8:7;}finally{populating=false;}}
+            if(DirectContentSimilarity){populating=true;try{SetSelectedKinds(directVideoSimilarity||directVideoAudioSimilarity?"video":"audio");SearchMode.SelectedIndex=directVideoAudioSimilarity?9:directVideoSimilarity?8:7;}finally{populating=false;}}
             if(view=="history")view="all";page=0;UpdateSearchMethod();await LoadAsync();
         }
         finally{transitions.Release();if(PendingAutoSearch&&!disposed){searchTimer.Stop();searchTimer.Start();}}
@@ -1436,7 +1467,7 @@ public sealed partial class MainPage : Page
         {
             if(disposed||(!wasLoading&&!await ConfirmDiscardAsync())||similarityReturn is not SearchBookmark bookmark)return;
             populating=true;
-            Query.Text=bookmark.Query;Kind.SelectedIndex=bookmark.Kind;SearchMode.SelectedIndex=bookmark.Mode;
+            Query.Text=bookmark.Query;SetSelectedKinds(bookmark.Kind);SearchMode.SelectedIndex=bookmark.Mode;
             RestoreSearchRoots(bookmark.Roots);AIMatchedOnly.IsChecked=bookmark.LiteralOnly;
             SimilarityBoundary.Value=bookmark.Boundary??double.NaN;AIResultGroup.SelectedIndex=bookmark.Group;
             SetShelfScope(bookmark.Shelves);SetTagScope(bookmark.Tag);view=bookmark.View;page=bookmark.Page;ClearSimilarity();RestoreNavigation();populating=false;
@@ -1497,7 +1528,7 @@ public sealed partial class MainPage : Page
     private async Task NavigateAsync(int nextPage,bool normalSearch=false) {
         if(!ready||saving||!await transitions.WaitAsync(0))return;
         try {
-            if(!await ConfirmDiscardAsync()){populating=true;Query.Text=lastQuery;Kind.SelectedIndex=lastKind;SearchMode.SelectedIndex=lastMode;RestoreSearchRoots(lastRoots);AIMatchedOnly.IsChecked=lastLiteralOnly;SimilarityBoundary.Value=lastBoundary??double.NaN;AIResultGroup.SelectedIndex=lastResultGroup;UpdateSearchMethod();populating=false;return;}
+            if(!await ConfirmDiscardAsync()){populating=true;Query.Text=lastQuery;SetSelectedKinds(lastKind);SearchMode.SelectedIndex=lastMode;RestoreSearchRoots(lastRoots);AIMatchedOnly.IsChecked=lastLiteralOnly;SimilarityBoundary.Value=lastBoundary??double.NaN;AIResultGroup.SelectedIndex=lastResultGroup;UpdateSearchMethod();populating=false;return;}
             var reuse=!normalSearch&&!PendingSearch&&nextPage!=page;
             if(normalSearch||Query.Text!=lastQuery||SearchMode.SelectedIndex!=lastMode)ClearSimilarity();
             page=nextPage;await LoadAsync(reuseSession: reuse);
@@ -2119,7 +2150,7 @@ public sealed partial class MainPage : Page
     private void Query_Changed(object sender,TextChangedEventArgs e){UpdateClearSearchConditionsVisibility();searchTimer?.Stop();if(ready&&!populating&&!queryComposing&&PendingAutoSearch)searchTimer!.Start();}
     private bool HasActiveSearchConditions()
         =>!string.IsNullOrEmpty(Query?.Text)
-        ||(Kind?.SelectedIndex??0)>0
+        ||selectedKindFilter.Length>0
         ||(SearchMode?.SelectedIndex??0)>0
         ||similarityOrigin is not null
         ||selectedShelfIds is not null
@@ -2153,7 +2184,7 @@ public sealed partial class MainPage : Page
             {
                 queryComposing=false;
                 Query.Text="";
-                Kind.SelectedIndex=0;
+                SetSelectedKinds("");
                 SearchMode.SelectedIndex=0;
                 AIMatchedOnly.IsChecked=false;
                 UnreviewedOnly.IsChecked=false;
@@ -2197,7 +2228,7 @@ public sealed partial class MainPage : Page
         // Stop both the running request and any input already queued before
         // this click. Input changed after the click remains a new search.
         explicitlyCancelledSearch=similarityCancellation.Token;
-        lastQuery=Query.Text;lastKind=Kind.SelectedIndex;lastMode=SearchMode.SelectedIndex;
+        lastQuery=Query.Text;lastKind=selectedKindFilter;lastMode=SearchMode.SelectedIndex;
         lastRoots=selectedSearchRoots?.ToArray();lastLiteralOnly=AIMatchedOnly.IsChecked==true;
         lastBoundary=BoundaryValue();lastResultGroup=AIResultGroup.SelectedIndex;
         similarityCancellation.Cancel();
@@ -2218,7 +2249,7 @@ public sealed partial class MainPage : Page
     private void UpdateSearchMethod()
     {
         // SelectionChanged also runs during initialization and dirty-state rollback.
-        if(Query is null || Kind is null || SearchMethodHint is null || SimilarityBar is null || SimilarityTitle is null)return;
+        if(Query is null || KindFilterButton is null || SearchMethodHint is null || SimilarityBar is null || SimilarityTitle is null)return;
         var modeIndex=Math.Clamp(SearchMode.SelectedIndex,0,9);
         var method=SearchMethod.FromIndex(modeIndex);
         var isAIMode=modeIndex is not (0 or 4 or 5);
@@ -2254,7 +2285,7 @@ public sealed partial class MainPage : Page
         else SimilarityTitle.Text="";
         UpdateSearchAIUnreadyBar();
         var ai=method.IsAI&&!method.IsDirectContent&&!similar;
-        Kind.IsEnabled=!method.IsDirectContent&&!DirectContentSimilarity;
+        KindFilterButton.IsEnabled=!method.IsDirectContent&&!DirectContentSimilarity;
         SearchOptions.Visibility=ai?Visibility.Visible:Visibility.Collapsed;
         var candidates=method.IsTagCandidates&&!similar;
         var pageText=method.IsPageText&&!similar;
@@ -2286,15 +2317,28 @@ public sealed partial class MainPage : Page
     {
         if((SearchMode.SelectedIndex is 7 or 8 or 9)&&ready&&!populating)
         {
-            populating=true;Kind.SelectedIndex=(SearchMode.SelectedIndex is 8 or 9)?3:4;populating=false;
+            populating=true;SetSelectedKinds((SearchMode.SelectedIndex is 8 or 9)?"video":"audio");populating=false;
         }
         UpdateSearchMethod();
         similarityCancellation?.Cancel();
         searchTimer?.Stop();
     }
     private void AIMatchedOnly_Changed(object sender,RoutedEventArgs e){UpdateClearSearchConditionsVisibility();similarityCancellation?.Cancel();searchTimer?.Stop();if(ready&&!populating&&PendingAutoSearch)searchTimer!.Start();}
-    private void Kind_Changed(object sender,SelectionChangedEventArgs e){UpdateClearSearchConditionsVisibility();similarityCancellation?.Cancel();searchTimer?.Stop();if(ready&&!populating&&PendingAutoSearch)searchTimer!.Start();}
-    private void CloseBrowseMenus(){ItemSizeFlyout.Hide();BrowseActionsFlyout.Hide();}
+    private void KindFilterCheck_Changed(object sender,RoutedEventArgs e)
+    {
+        if(populating)return;
+        selectedKindFilter=ReadSelectedKindsFromChecks();
+        UpdateKindFilterButton();
+        UpdateClearSearchConditionsVisibility();similarityCancellation?.Cancel();searchTimer?.Stop();if(ready&&PendingAutoSearch)searchTimer!.Start();
+    }
+    private void KindFilterAll_Click(object sender,RoutedEventArgs e)
+    {
+        KindFilterFlyout.Hide();
+        if(selectedKindFilter.Length==0)return;
+        SetSelectedKinds("");
+        UpdateClearSearchConditionsVisibility();similarityCancellation?.Cancel();searchTimer?.Stop();if(ready&&!populating&&PendingAutoSearch)searchTimer!.Start();
+    }
+    private void CloseBrowseMenus(){ItemSizeFlyout.Hide();BrowseActionsFlyout.Hide();KindFilterFlyout?.Hide();}
     private void BrowseActions_Click(object sender,RoutedEventArgs e)=>ItemSizeFlyout.Hide();
     private async void Previous_Click(object sender,RoutedEventArgs e){CloseBrowseMenus();await NavigateAsync(PreviousBrowsePage());}
     private async void Next_Click(object sender,RoutedEventArgs e){CloseBrowseMenus();await NavigateAsync(NextBrowsePage());}
@@ -3825,7 +3869,7 @@ public sealed partial class MainPage : Page
 
     private bool CanRefreshEmptyLibraryAfterScan()=>!disposed&&!folderHubOpen&&!shelfHubOpen&&!settingsHubOpen&&rows.Count==0&&active is null
         &&view=="all"&&similarityOrigin is null&&selectedSearchRoots is null&&selectedShelfIds is null
-        &&Kind.SelectedIndex==0&&SearchMode.SelectedIndex==0&&string.IsNullOrWhiteSpace(Query.Text);
+        &&selectedKindFilter.Length==0&&SearchMode.SelectedIndex==0&&string.IsNullOrWhiteSpace(Query.Text);
 
     private async Task PollScanStateAsync()
     {

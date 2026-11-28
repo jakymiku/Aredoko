@@ -2,14 +2,18 @@
 import json
 from shelves import shelf_clause
 from library_index import TYPES
-from media_filters import QUERY_KINDS,kind_clause,tag_clause
+from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
 from search_terms import normalize, split_terms
 from tag_suggestions import SuggestionConflict
 from ai_search import AIBusy
 
 
 def validate_candidate_search(query='', kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None):
-    if not isinstance(query,str) or len(query)>300 or kind not in ('',*QUERY_KINDS) or view not in ('all','favorites','unreviewed','shelf'):
+    try:
+        parse_kinds(kind)
+    except ValueError as error:
+        raise ValueError('Invalid candidate search') from error
+    if not isinstance(query,str) or len(query)>300 or view not in ('all','favorites','unreviewed','shelf'):
         raise ValueError('Invalid candidate search')
     if type(page) is not int or not 0<=page<=1000000:raise ValueError('Invalid page')
     if shelf is not None and (not isinstance(shelf,str) or len(shelf)>80):raise ValueError('Invalid shelf')

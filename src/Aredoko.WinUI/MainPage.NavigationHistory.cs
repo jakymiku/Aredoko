@@ -99,7 +99,7 @@ public sealed partial class MainPage
                     populating=true;
                     try
                     {
-                        Query.Text=bookmark.Query;Kind.SelectedIndex=bookmark.Kind;SearchMode.SelectedIndex=bookmark.Mode;
+                        Query.Text=bookmark.Query;SetSelectedKinds(bookmark.Kind);SearchMode.SelectedIndex=bookmark.Mode;
                         RestoreSearchRoots(bookmark.Roots);SetShelfScope(bookmark.Shelves);SetTagScope(bookmark.Tag);AIMatchedOnly.IsChecked=bookmark.LiteralOnly;
                         SimilarityBoundary.Value=bookmark.Boundary??double.NaN;AIResultGroup.SelectedIndex=bookmark.Group;
                         view=bookmark.View;page=bookmark.Page;similarityOrigin=target.Origin;similarityOriginPage=bookmark.OriginPage;similarityOriginMs=bookmark.OriginMs;directAudioSimilarity=target.DirectAudio;directVideoSimilarity=target.DirectVideo;directVideoAudioSimilarity=target.DirectVideoAudio;similarityReturn=target.SimilarityReturn;UpdateSearchMethod();RestoreNavigation();

@@ -213,6 +213,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
     image_stamp=IndexStamp(ai) if isinstance(ai,AISearch) else None
     def result_stamp(conditions):
         mode=conditions.get('mode')
+        if mode=='page-text':return catalog.page_generation()
         if mode in ('video-direct','video-similar'):return video.stamp()
         if mode in ('audio-direct','audio-similar','video-audio-direct','video-audio-similar'):return audio.stamp()
         if mode in ('semantic','similar','pending-proposals-semantic'):return image_stamp() if image_stamp is not None else None

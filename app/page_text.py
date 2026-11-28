@@ -14,7 +14,7 @@ import time
 from ai_process import AIUnavailable
 from ai_search import AIBusy
 from library_index import TYPES, _excluded
-from media_filters import QUERY_KINDS,kind_clause,tag_clause
+from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
 from page_index import identifier, token
 from previews import ReaderChanged
 from search_terms import normalize_document, split_terms
@@ -212,7 +212,11 @@ class PageTextIndex:
         if type(query) is not str or not 1 <= len(query) <= 300:
             raise ValueError('Invalid text query')
         terms = split_terms(query)
-        if not terms or kind not in ('', *QUERY_KINDS) or view not in ('all','favorites','unreviewed','shelf'):
+        try:
+            parse_kinds(kind)
+        except ValueError as error:
+            raise ValueError('Invalid text filter') from error
+        if not terms or view not in ('all','favorites','unreviewed','shelf'):
             raise ValueError('Invalid text filter')
         if type(page) is not int or not 0 <= page <= 1000000:
             raise ValueError('Invalid text paging')

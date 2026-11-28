@@ -7,6 +7,13 @@ internal static class LibrarySelectionTests
     public static async Task Run(Action<bool,string> check)
     {
         check(MediaKindFilter.FromIndex(5)=="compressed"&&MediaKindFilter.FromIndex(1)=="book","compressed filter keeps existing UI indices and book contract");
+        check(MediaKindFilter.NormalizeKinds(["compressed","image","compressed"])=="image,compressed","multi-kind normalizes to canonical order without duplicates");
+        check(MediaKindFilter.NormalizeKinds(MediaKindFilter.SelectableKinds)=="","selecting all kinds normalizes to empty filter");
+        check(MediaKindFilter.FormatButtonLabel("image,compressed")=="画像・圧縮","multi-kind formats two-kind label");
+        check(MediaKindFilter.FormatButtonLabel("book,image,video")=="種類 (3件)","multi-kind formats 3+ kind summary");
+        check(MediaKindFilter.ShowImageTileBadge("image") && MediaKindFilter.ShowImageTileBadge("image,compressed") && !MediaKindFilter.ShowImageTileBadge("") && !MediaKindFilter.ShowImageTileBadge("book"),"tile image badge preserves visibility for single and multi-kind filters");
+        var multiCond=ResultSearchConditions.Create("test","image,compressed","all",SearchMethod.FromIndex(0),null,null)!;
+        check(multiCond["kind"]?.GetValue<string>()=="image,compressed","ResultSearchConditions passes multi-kind string cleanly");
         foreach(var (kind,path,expected) in new[]{("book","comic.CBZ",true),("archive","comic.zip",true),("book","comic.pdf",false),("book","comic/",false),("image","comic.cbz.png",false)})
         {
             var row=new MediaRow{Id=1,Kind=kind,Location=path,Availability="present"};

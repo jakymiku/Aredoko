@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from catalog import Catalog
 from shelves import ShelfStore, shelf_clause
 from root_preferences import RootPreferences
-from media_filters import QUERY_KINDS,kind_clause,tag_clause
+from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
 from writer_fence import WriterFence,ConnectionWriteFence
 from library_index import LibraryIndex, TYPES, is_folder_book, folder_title
 from search_terms import register as register_search_terms, split_terms, explain_matches
@@ -59,6 +59,7 @@ class ProductionCatalog(Catalog):
     def __init__(self, path):
         self.writer_fence=WriterFence()
         self._result_generation = 0
+        self._page_generation = 0
         self._result_generation_lock = threading.RLock()
         # Never reinterpret an existing fictional demo database as a real library.
         if Path(path).exists() and Path(path).stat().st_size > 0:
@@ -123,12 +124,16 @@ class ProductionCatalog(Catalog):
     @contextmanager
     def connect(self):
         # Observe query-affecting writes at the shared connection boundary.
-        # View/position writes deliberately leave frozen result order intact.
+        # View/position writes and background page-snapshot indexing leave
+        # literal/history/semantic frozen results intact.
         changed = False
+        page_changed = False
         def observe(action, table, column, database, trigger):
-            nonlocal changed
-            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
-                if database == 'main' and table not in ('view_history', 'reader_progress', 'scan_jobs'):
+            nonlocal changed, page_changed
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) and database == 'main':
+                if table in ('page_snapshots', 'page_entries', 'page_heads'):
+                    page_changed = True
+                elif table not in ('view_history', 'reader_progress', 'scan_jobs'):
                     changed = True
             return sqlite3.SQLITE_OK
         fenced=ConnectionWriteFence(self.writer_fence,observe)
@@ -140,16 +145,22 @@ class ProductionCatalog(Catalog):
                     yield db
                 except BaseException:
                     # Conservatively invalidate even a rolled-back write attempt.
-                    if changed and db.total_changes != before:
+                    if (changed or page_changed) and db.total_changes != before:
                         with self._result_generation_lock:
-                            self._result_generation += 1
+                            if changed:
+                                self._result_generation += 1
+                            if page_changed:
+                                self._page_generation += 1
                     raise
                 else:
-                    if changed and db.total_changes != before:
+                    if (changed or page_changed) and db.total_changes != before:
                         # Publish generation and commit together to session readers.
                         with self._result_generation_lock:
                             db.commit()
-                            self._result_generation += 1
+                            if changed:
+                                self._result_generation += 1
+                            if page_changed:
+                                self._page_generation += 1
                 finally:
                     db.set_authorizer(None)
         finally:fenced.close()
@@ -157,6 +168,10 @@ class ProductionCatalog(Catalog):
     def result_generation(self):
         with self._result_generation_lock:
             return self._state_epoch, self._result_generation
+
+    def page_generation(self):
+        with self._result_generation_lock:
+            return self._page_generation
 
     def seed(self, count=0):
         raise ValueError('Synthetic seeding is not available in production')
@@ -204,7 +219,8 @@ class ProductionCatalog(Catalog):
     FIELDS_NO_SHELVES = "i.*,'[]' AS shelf_ids,l.root_id,l.relative_path,l.status AS availability,l.size_bytes,l.mtime_ns"
 
     def search(self, query='', kind='', view='all', page=0, limit=60, root_id=None, root_ids=None, shelf=None, shelf_ids=None, tag=None, *, result_sink=None, cancelled=None):
-        if not isinstance(kind,str) or kind and kind not in QUERY_KINDS or view not in ('all','favorites','unreviewed','shelf','history'):
+        parse_kinds(kind)
+        if view not in ('all','favorites','unreviewed','shelf','history'):
             raise ValueError('Invalid filter')
         tag_where,tag_values=tag_clause(tag)
         if type(page) is not int or page<0 or not 1<=limit<=120 or len(query)>300:

@@ -15,7 +15,7 @@ public sealed partial class MainPage
         bool hasList = rows.Count > 0 || scannedItems > 0 || activeRoots.Any(r => !string.IsNullOrEmpty(r.LastScannedAt));
 
         bool show = !gettingStartedDismissed && !settingsHubOpen && rows.Count == 0 && !hasList && view == "all" && string.IsNullOrWhiteSpace(Query.Text)
-            && Kind.SelectedIndex == 0 && selectedSearchRoots is null && selectedShelfIds is null && similarityOrigin is null;
+            && selectedKindFilter.Length == 0 && selectedSearchRoots is null && selectedShelfIds is null && similarityOrigin is null;
         GettingStarted.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         if (show)
         {
@@ -33,7 +33,7 @@ public sealed partial class MainPage
             if (GettingStartedFolders is not null)
                 GettingStartedFolders.Content = hasFolder ? AppText.L("登録フォルダを開く", "Open Registered Folders") : AppText.L("フォルダを追加", "Add Folder");
         }
-        else if (gettingStartedDismissed && rows.Count == 0 && !hasList && view == "all" && string.IsNullOrWhiteSpace(Query.Text) && Kind.SelectedIndex == 0 && selectedSearchRoots is null && selectedShelfIds is null && similarityOrigin is null)
+        else if (gettingStartedDismissed && rows.Count == 0 && !hasList && view == "all" && string.IsNullOrWhiteSpace(Query.Text) && selectedKindFilter.Length == 0 && selectedSearchRoots is null && selectedShelfIds is null && similarityOrigin is null)
         {
             Empty.Visibility = Visibility.Visible;
             Empty.Text = AppText.L("左メニューの「登録フォルダ」からいつでも追加・更新できます。", "You can add or scan folders anytime from Registered Folders in the left navigation.");

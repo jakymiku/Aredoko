@@ -309,7 +309,7 @@ internal sealed class MediaCardSlot
     private readonly Func<MediaRow, string> formatFullMetadata;
     private readonly Func<MediaRow, string> formatFolderLabel;
     private readonly Func<long, string> shelfName;
-    private readonly Func<int> kindIndex;
+    private readonly Func<string> kindFilter;
     private readonly Func<MediaRow, bool> canOpenMedia;
     private readonly Func<MediaRow, string> openTooltip;
 
@@ -325,7 +325,7 @@ internal sealed class MediaCardSlot
         Func<MediaRow, string> formatFullMetadata,
         Func<MediaRow, string> formatFolderLabel,
         Func<long, string> shelfName,
-        Func<int> kindIndex,
+        Func<string> kindFilter,
         Func<MediaRow, bool> canOpenMedia,
         Func<MediaRow, string> openTooltip)
     {
@@ -335,7 +335,7 @@ internal sealed class MediaCardSlot
         this.formatFullMetadata = formatFullMetadata;
         this.formatFolderLabel = formatFolderLabel;
         this.shelfName = shelfName;
-        this.kindIndex = kindIndex;
+        this.kindFilter = kindFilter;
         this.canOpenMedia = canOpenMedia;
         this.openTooltip = openTooltip;
 
@@ -884,7 +884,7 @@ internal sealed class MediaCardSlot
             target.Container.Visibility = Visibility.Visible;
         }
 
-        if (!IsTiles || (row.Kind == "image" && kindIndex() is not (0 or 1)))
+        if (!IsTiles || (row.Kind == "image" && MediaKindFilter.ShowImageTileBadge(kindFilter())))
             AddBadge(kindText, $"ItemKindBadge{row.Id}");
         if (shelves.Length > 0)
             AddBadge("📚 " + ShelfProtocol.SummarizeNames(shelves, maxVisible: 1), $"ItemShelfBadge{row.Id}");
