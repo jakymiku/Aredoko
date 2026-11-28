@@ -30,7 +30,7 @@ internal sealed class Bootstrap : Form
     volatile bool awaitingConsent;
     bool allowClose, failed;
     string logPath;
-    string setupCancelPath;
+    volatile string setupCancelPath;
     long lastFrame=Stopwatch.GetTimestamp();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
     readonly JavaScriptSerializer json=new JavaScriptSerializer { MaxJsonLength=4096, RecursionLimit=8 };
@@ -51,6 +51,7 @@ internal sealed class Bootstrap : Form
                 foreach(var invalid in new[]{null,"","relative","C:relative",@"\root-relative"})
                 {try{LocalDataRoot(invalid);return 2;}catch(IOException){}}
                 if(LocalDataRoot(Path.GetTempPath())!=Path.GetFullPath(Path.GetTempPath()))return 2;
+                if(!IsSharingViolation(new IOException("busy",unchecked((int)0x80070020)))||IsSharingViolation(new IOException("other",unchecked((int)0x80070002))))return 2;
                 return 0;
             }catch{return 2;}
         }
@@ -178,9 +179,10 @@ internal sealed class Bootstrap : Form
     {
         if(interactive||cancelRequested)return;cancelRequested=true;
         cancel.Enabled=false;stage.Text=L("終了処理中です。しばらくお待ちください。","Canceling startup. Please wait.");
-        if(setupCancelPath!=null)
+        var cancelMarker=setupCancelPath;
+        if(cancelMarker!=null)
         {
-            try { using(var marker=new FileStream(setupCancelPath,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){} }
+            try { using(var marker=new FileStream(cancelMarker,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){} }
             catch(IOException error) { count.Text=L("取消通知を保存できませんでした: ","Could not save cancel marker: ")+error.Message; }
         }
         new Thread(delegate(){try{Send("cancel");}catch(Exception){}}){IsBackground=true}.Start();
@@ -271,6 +273,7 @@ internal sealed class Bootstrap : Form
             var logLock=new object();
             DataReceivedEventHandler record=delegate(object sender,DataReceivedEventArgs line) {
                 if(line.Data==null)return;
+                Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
                 var download=downloading?SetupDownloadProgress(line.Data):null;
                 if(download!=null)
                 {
@@ -286,10 +289,21 @@ internal sealed class Bootstrap : Form
             };
             child.OutputDataReceived+=record;child.ErrorDataReceived+=record;
             child.Start();child.BeginOutputReadLine();child.BeginErrorReadLine();
-            // Children poll the cancellation marker; do not terminate a venv
-            // writer and then let another startup race its incomplete files.
-            while(!child.WaitForExit(100))Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
-            child.WaitForExit();
+            Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
+            long cancelAt=0;
+            while(!child.WaitForExit(100))
+            {
+                if(cancelRequested)
+                {
+                    if(cancelAt==0)cancelAt=Stopwatch.GetTimestamp();
+                    else if((Stopwatch.GetTimestamp()-cancelAt)/(double)Stopwatch.Frequency>5.0)
+                    {
+                        try{child.Kill();}catch(Exception){}
+                        break;
+                    }
+                }
+            }
+            if(!child.HasExited)child.WaitForExit(2000);
             if(cancelRequested)throw new OperationCanceledException();
             if(child.ExitCode!=0)throw new IOException(L(operation+"に失敗しました。ログを確認してください。",operation+" failed. Please check the log."));
         }
@@ -331,6 +345,44 @@ internal sealed class Bootstrap : Form
             return EnsureManagedPython(root,local,log,identifier,verifiedHelper.Name);
     }
 
+    static bool IsSharingViolation(IOException ex)
+    {
+        return Marshal.GetHRForException(ex)==unchecked((int)0x80070020);
+    }
+
+    FileStream OpenSetupLease(string lease)
+    {
+        for(int attempt=0;attempt<30;attempt++)
+        {
+            if(cancelRequested)throw new OperationCanceledException();
+            try{return new FileStream(lease,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
+            catch(IOException ex)
+            {
+                if(!IsSharingViolation(ex))throw;
+                if(attempt==29)throw new IOException(L("別のAredokoが基本環境を準備しています。完了してからもう一度起動してください。","Another Aredoko instance is preparing the base runtime. Please wait and try again."));
+                Thread.Sleep(100);
+            }
+        }
+        throw new IOException(L("別のAredokoが基本環境を準備しています。完了してからもう一度起動してください。","Another Aredoko instance is preparing the base runtime. Please wait and try again."));
+    }
+
+    bool ConfirmRepair(string message)
+    {
+        DialogResult choice=DialogResult.Cancel;
+        awaitingConsent=true;
+        try { Invoke((Action)delegate { choice=MessageBox.Show(this,message,L("Aredoko 基本環境の修復","Aredoko Runtime Repair"),MessageBoxButtons.OKCancel,MessageBoxIcon.Warning); }); }
+        finally { awaitingConsent=false; Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp()); }
+        return choice==DialogResult.OK;
+    }
+
+    static void QuarantineDirectory(string path,string suffix)
+    {
+        if(!Directory.Exists(path))return;
+        if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException(L("リンクを含む配置は修復できません。新しいフォルダを確認してください。","Cannot repair a linked runtime directory."));
+        Directory.Move(path,path+".broken-"+suffix);
+    }
+
     string EnsureManagedPython(string root,string local,FileStream log,string identifier,string helper)
     {
         var app=ManagedDirectory(local,"Aredoko");
@@ -339,33 +391,66 @@ internal sealed class Bootstrap : Form
         var wheel=Path.Combine(artifacts,"pillow-12.3.0-cp313-cp313-win_amd64.whl");
         var basePython=Path.Combine(runtimes,"cpython-3.13.17");var environment=Path.Combine(runtimes,identifier);
         setupCancelPath=Path.Combine(app,"logs","setup-cancel-"+session);
-        // One owner for this shared setup location. Existing backend data and
-        // working environments are not deleted or overwritten.
-        var lease=Path.Combine(app,"runtime-setup.owner.lock");
-        if(File.Exists(lease))Ordinary(lease,false);
-        using(var owner=new FileStream(lease,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
+        try
         {
-            Native.FileInfo ownerInfo;
-            if(!Native.GetFileInformationByHandle(owner.SafeFileHandle,out ownerInfo)||ownerInfo.Links!=1||(ownerInfo.Attributes&0x400)!=0)
-                throw new IOException(L("基本環境の保存先を確認できません。","Could not verify the base runtime location."));
-            if(cancelRequested)throw new OperationCanceledException();
-            if(!File.Exists(package)||!File.Exists(wheel))
+            // One owner for this shared setup location. Existing backend data and
+            // working environments are not deleted or overwritten.
+            var lease=Path.Combine(app,"runtime-setup.owner.lock");
+            if(File.Exists(lease))Ordinary(lease,false);
+            using(var owner=OpenSetupLease(lease))
             {
-                if(smoke)throw new IOException(L("基本環境が未導入です。通常のAredoko.exeから準備してください。","Base runtime is not installed. Launch Aredoko.exe normally first."));
-                DialogResult choice=DialogResult.Cancel;
-                awaitingConsent=true;
-                Invoke((Action)delegate { choice=MessageBox.Show(this,L("初回のみ基本ファイル（約22 MB）をダウンロードします。\n空き容量目安：300 MB以上 · 元ファイルやPC環境は変更しません。\n\n詳細：Python 3.13.17・Pillow 12.3.0（AIモデル等は任意のため含みません）\nダウンロードを開始しますか？","On first run, Aredoko downloads base runtime files (approx. 22 MB).\nRecommended free space: 300 MB+ · Your files and PC settings are never changed.\n\nIncludes: Python 3.13.17 & Pillow 12.3.0 (optional AI models are not included).\nStart download?"),L("Aredoko 初回準備","Aredoko First-Time Setup"),MessageBoxButtons.OKCancel,MessageBoxIcon.Information); });
-                awaitingConsent=false;
-                Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
-                if(choice!=DialogResult.OK)throw new OperationCanceledException();
+                Native.FileInfo ownerInfo;
+                if(!Native.GetFileInformationByHandle(owner.SafeFileHandle,out ownerInfo)||ownerInfo.Links!=1||(ownerInfo.Attributes&0x400)!=0)
+                    throw new IOException(L("基本環境の保存先を確認できません。","Could not verify the base runtime location."));
+                if(cancelRequested)throw new OperationCanceledException();
+                if(!File.Exists(package)||!File.Exists(wheel))
+                {
+                    if(smoke)throw new IOException(L("基本環境が未導入です。通常のAredoko.exeから準備してください。","Base runtime is not installed. Launch Aredoko.exe normally first."));
+                    DialogResult choice=DialogResult.Cancel;
+                    awaitingConsent=true;
+                    Invoke((Action)delegate { choice=MessageBox.Show(this,L("初回のみ基本ファイル（約22 MB）をダウンロードします。\n空き容量目安：300 MB以上 · 元ファイルやPC環境は変更しません。\n\n詳細：Python 3.13.17・Pillow 12.3.0（AIモデル等は任意のため含みません）\nダウンロードを開始しますか？","On first run, Aredoko downloads base runtime files (approx. 22 MB).\nRecommended free space: 300 MB+ · Your files and PC settings are never changed.\n\nIncludes: Python 3.13.17 & Pillow 12.3.0 (optional AI models are not included).\nStart download?"),L("Aredoko 初回準備","Aredoko First-Time Setup"),MessageBoxButtons.OKCancel,MessageBoxIcon.Information); });
+                    awaitingConsent=false;
+                    Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
+                    if(choice!=DialogResult.OK)throw new OperationCanceledException();
+                }
+                if(!File.Exists(package))SetupCommand(helper,"--fetch cpython \""+package+"\"",root,log,L("Pythonの取得","Downloading Python"));
+                if(!File.Exists(wheel))SetupCommand(helper,"--fetch pillow \""+wheel+"\"",root,log,L("画像処理ライブラリの取得","Downloading Pillow"));
+                bool baseExisted=Directory.Exists(basePython);
+                try
+                {
+                    SetupCommand(helper,"\""+basePython+"\" \""+package+"\""+(baseExisted?" --verify":""),root,log,L("Pythonの検証と配置","Verifying & unpacking Python"));
+                }
+                catch(IOException)
+                {
+                    if(!baseExisted||smoke||cancelRequested||!ConfirmRepair(L("基本環境（Python）の一部ファイルが破損または不足しています。修復して起動し直しますか？\n（既存の作品データ・設定は保持されます）","Base Python runtime files are incomplete or damaged. Repair and retry startup?\n(Your media library and settings are kept.)")))
+                        throw;
+                    QuarantineDirectory(environment,session);
+                    QuarantineDirectory(basePython,session);
+                    SetupCommand(helper,"\""+basePython+"\" \""+package+"\"",root,log,L("Pythonの再配置","Reinstalling Python"));
+                }
+                var script=Path.Combine(root,"tools","prepare_basic_runtime.py");Ordinary(script,false);
+                var baseExe=Path.Combine(basePython,"tools","python.exe");
+                bool envExisted=Directory.Exists(environment);
+                try
+                {
+                    SetupCommand(baseExe,"-I -X utf8 -B \""+script+"\" --wheel \""+wheel+"\" --output \""+environment+"\""+(envExisted?" --verify":""),root,log,L("基本環境の構築・確認","Setting up & verifying base runtime"));
+                }
+                catch(IOException)
+                {
+                    if(!envExisted||smoke||cancelRequested||!ConfirmRepair(L("基本環境（画像処理ライブラリ）の整合性を確認できませんでした。修復して起動し直しますか？\n（既存の作品データ・設定は保持されます）","Base runtime environment verification failed. Repair and retry startup?\n(Your media library and settings are kept.)")))
+                        throw;
+                    QuarantineDirectory(environment,session);
+                    SetupCommand(baseExe,"-I -X utf8 -B \""+script+"\" --wheel \""+wheel+"\" --output \""+environment+"\"",root,log,L("基本環境の再構築","Rebuilding base runtime"));
+                }
             }
-            if(!File.Exists(package))SetupCommand(helper,"--fetch cpython \""+package+"\"",root,log,L("Pythonの取得","Downloading Python"));
-            if(!File.Exists(wheel))SetupCommand(helper,"--fetch pillow \""+wheel+"\"",root,log,L("画像処理ライブラリの取得","Downloading Pillow"));
-            SetupCommand(helper,"\""+basePython+"\" \""+package+"\""+(Directory.Exists(basePython)?" --verify":""),root,log,L("Pythonの検証と配置","Verifying & unpacking Python"));
-            var script=Path.Combine(root,"tools","prepare_basic_runtime.py");Ordinary(script,false);
-            SetupCommand(Path.Combine(basePython,"tools","python.exe"),"-I -X utf8 -B \""+script+"\" --wheel \""+wheel+"\" --output \""+environment+"\""+(Directory.Exists(environment)?" --verify":""),root,log,L("基本環境の構築・確認","Setting up & verifying base runtime"));
+            return Path.Combine(environment,"Scripts","python.exe");
         }
-        return Path.Combine(environment,"Scripts","python.exe");
+        finally
+        {
+            var marker=setupCancelPath;
+            setupCancelPath=null;
+            if(marker!=null){try{if(File.Exists(marker))File.Delete(marker);}catch(Exception){}}
+        }
     }
     void Run()
     {
@@ -514,11 +599,11 @@ internal sealed class Bootstrap : Form
         [DllImport("kernel32.dll")]static extern void DeleteProcThreadAttributeList(IntPtr list);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern bool CreateProcessW(string app,StringBuilder command,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr environment,string cwd,ref Extended startup,out ProcessInfo info);
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll",SetLastError=true)]static extern bool TerminateProcess(IntPtr process,uint exitCode);
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern uint WaitForSingleObject(IntPtr process,uint milliseconds);
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool GetExitCodeProcess(IntPtr process,out uint code);
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInfo info);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder image,ref uint size);
-        [DllImport("kernel32.dll",SetLastError=true)]static extern bool GetProcessTimes(IntPtr process,out System.Runtime.InteropServices.ComTypes.FILETIME creation,out System.Runtime.InteropServices.ComTypes.FILETIME exit,out System.Runtime.InteropServices.ComTypes.FILETIME kernel,out System.Runtime.InteropServices.ComTypes.FILETIME user);
         static void Check(bool success){if(!success)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
         internal static IntPtr Start(string exe,string command,string cwd,IntPtr stderr,out Stream input,out Stream output)
         {
@@ -535,20 +620,18 @@ internal sealed class Bootstrap : Form
                 handles=Marshal.AllocHGlobal(IntPtr.Size*3);Marshal.WriteIntPtr(handles,0,childIn);Marshal.WriteIntPtr(handles,IntPtr.Size,childOut);Marshal.WriteIntPtr(handles,IntPtr.Size*2,stderr);
                 Check(UpdateProcThreadAttribute(list,0,new IntPtr(0x20002),handles,new IntPtr(IntPtr.Size*3),IntPtr.Zero,IntPtr.Zero));
                 var start=new Extended{Info=new Startup{Size=Marshal.SizeOf(typeof(Extended)),Flags=0x100,In=childIn,Out=childOut,Error=stderr},Attributes=list};
-                long started=DateTime.UtcNow.ToFileTimeUtc();
                 Check(CreateProcessW(exe,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,true,0x08080000,IntPtr.Zero,cwd,ref start,out pi));
-                // Retain the creation handle and prove its path and creation time.
+                // Retain the creation handle directly and verify the resolved executable path.
                 var image=new StringBuilder(32768);uint count=32768;Check(QueryFullProcessImageNameW(pi.Process,0,image,ref count));
-                System.Runtime.InteropServices.ComTypes.FILETIME created,ended,kernel,user;Check(GetProcessTimes(pi.Process,out created,out ended,out kernel,out user));
-                long time=((long)(uint)created.dwHighDateTime<<32)|(uint)created.dwLowDateTime;
-                if(time<started||!String.Equals(Path.GetFullPath(image.ToString()),Path.GetFullPath(exe),StringComparison.OrdinalIgnoreCase))throw new IOException(L("起動した実行環境を確認できません。","Could not verify the started Python process."));
+                if(!String.Equals(Path.GetFullPath(image.ToString()),Path.GetFullPath(exe),StringComparison.OrdinalIgnoreCase))throw new IOException(L("起動した実行環境を確認できません。","Could not verify the started Python process."));
                 input=new FileStream(new SafeFileHandle(parentIn,true),FileAccess.Write);parentIn=IntPtr.Zero;
                 output=new FileStream(new SafeFileHandle(parentOut,true),FileAccess.Read);parentOut=IntPtr.Zero;
                 var result=pi.Process;pi.Process=IntPtr.Zero;return result;
             }
             finally
             {
-                if(pi.Thread!=IntPtr.Zero)CloseHandle(pi.Thread);if(pi.Process!=IntPtr.Zero)CloseHandle(pi.Process);
+                if(pi.Thread!=IntPtr.Zero)CloseHandle(pi.Thread);
+                if(pi.Process!=IntPtr.Zero){try{TerminateProcess(pi.Process,1);}catch(Exception){}CloseHandle(pi.Process);}
                 foreach(var h in new[]{childIn,childOut,parentIn,parentOut})if(h!=IntPtr.Zero)CloseHandle(h);
                 SetHandleInformation(stderr,1,0);
                 if(initialized)DeleteProcThreadAttributeList(list);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(handles!=IntPtr.Zero)Marshal.FreeHGlobal(handles);

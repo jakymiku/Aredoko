@@ -72,26 +72,56 @@ internal static class PythonSetup
         DirectoryGuard(parent);
         if(File.Exists(destination) || Directory.Exists(destination)) throw new IOException("Artifact destination already exists.");
         var temporary = Path.Combine(parent, "artifact-" + Guid.NewGuid().ToString("N") + ".partial");
-        Download(url, temporary);
-        using(var input = new FileStream(temporary, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using(var sha = python ? (HashAlgorithm)SHA512.Create() : SHA256.Create())
+        try
         {
-            SingleLink(input);
-            var hash = sha.ComputeHash(input);
-            var actual = python ? Convert.ToBase64String(hash) : BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
-            if(actual != expected) throw new IOException("Official artifact hash mismatch; not published.");
+            Download(url, temporary);
+            using(var input = new FileStream(temporary, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using(var sha = python ? (HashAlgorithm)SHA512.Create() : SHA256.Create())
+            {
+                SingleLink(input);
+                var hash = sha.ComputeHash(input);
+                var actual = python ? Convert.ToBase64String(hash) : BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                if(actual != expected) throw new IOException("Official artifact hash mismatch; not published.");
+            }
+            CheckCancelled();
+            DirectoryGuard(parent);
+            File.Move(temporary, destination);
+            Console.WriteLine("Verified official artifact: " + artifact);
         }
-        CheckCancelled();
-        DirectoryGuard(parent);
-        File.Move(temporary, destination);
-        Console.WriteLine("Verified official artifact: " + artifact);
+        catch
+        {
+            try { if(File.Exists(temporary)) File.Delete(temporary); } catch {}
+            throw;
+        }
+    }
+
+    static bool IsRedirectStatus(HttpStatusCode code)
+    {
+        int numeric = (int)code;
+        return numeric == 301 || numeric == 302 || numeric == 303 || numeric == 307 || numeric == 308;
     }
 
     static void Download(string url, string destination)
     {
+        const int maxRedirects = 5;
+        var current = new Uri(url);
+        for(int hop = 0; ; hop++)
+        {
+            CheckCancelled();
+            if(current.Scheme != Uri.UriSchemeHttps) throw new IOException("Only HTTPS package URLs are allowed.");
+            Uri redirectTarget;
+            if(!DownloadOnce(current, destination, out redirectTarget)) return;
+            if(hop >= maxRedirects) throw new IOException("Too many package redirects.");
+            current = redirectTarget;
+        }
+    }
+
+    static bool DownloadOnce(Uri uri, string destination, out Uri redirectTarget)
+    {
+        redirectTarget = null;
         CheckCancelled();
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        var request = (HttpWebRequest)WebRequest.Create(url);
+        var request = (HttpWebRequest)WebRequest.Create(uri);
         request.AllowAutoRedirect = false;
         request.Timeout = 60000;
         request.ReadWriteTimeout = 60000;
@@ -102,6 +132,14 @@ internal static class PythonSetup
             {
                 using(var response = (HttpWebResponse)request.GetResponse())
                 {
+                    if(IsRedirectStatus(response.StatusCode))
+                    {
+                        var location = response.Headers["Location"];
+                        if(String.IsNullOrEmpty(location)) throw new IOException("Missing redirect location.");
+                        redirectTarget = new Uri(uri, location);
+                        if(redirectTarget.Scheme != Uri.UriSchemeHttps) throw new IOException("Non-HTTPS redirect target is not allowed.");
+                        return true;
+                    }
                     if(response.StatusCode != HttpStatusCode.OK) throw new IOException("Unexpected package response.");
                     if(response.ContentLength > 128L * 1024 * 1024) throw new IOException("Package exceeds download limit.");
                     using(var input = response.GetResponseStream())
@@ -131,6 +169,7 @@ internal static class PythonSetup
             catch(IOException) { CheckCancelled(); throw; }
         }
         CheckCancelled();
+        return false;
     }
 
     static void ReportDownload(long received,long total)
@@ -222,6 +261,10 @@ internal static class PythonSetup
             DirectoryGuard(parent);
             CheckCancelled();
             Directory.Move(payload, destination);
+        }
+        if(!verify && Directory.Exists(stage))
+        {
+            try { Directory.Delete(stage, true); } catch {}
         }
         Console.WriteLine("Official package verified and extracted: " + destination);
         Console.WriteLine("AI dependencies and model compatibility have NOT been verified.");
