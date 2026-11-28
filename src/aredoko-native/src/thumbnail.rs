@@ -145,16 +145,19 @@ fn extract_exif_orientation(data: &[u8]) -> u16 {
         while pos + 12 <= data.len() {
             let length = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
             let kind = &data[pos + 4..pos + 8];
-            if kind == b"IDAT" || kind == b"IEND" {
+            if kind == b"IEND" {
                 break;
             }
-            if pos + 12 + length > data.len() {
+            let Some(chunk_end) = pos.checked_add(12).and_then(|p| p.checked_add(length)) else {
+                break;
+            };
+            if chunk_end > data.len() {
                 break;
             }
             if kind == b"eXIf" {
                 return parse_tiff_orientation(&data[pos + 8..pos + 8 + length]);
             }
-            pos += 12 + length;
+            pos = chunk_end;
         }
         return 1;
     }
@@ -312,8 +315,9 @@ pub unsafe extern "C" fn aredoko_render_thumbnail(
         let orientation = extract_exif_orientation(data);
         let mut decoder = ImageReader::with_format(Cursor::new(data), format);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16_384);
-        limits.max_image_height = Some(16_384);
+        let max_dim = (max_pixels.min(u32::MAX as u64) as u32).max(16_384);
+        limits.max_image_width = Some(max_dim);
+        limits.max_image_height = Some(max_dim);
         decoder.limits(limits);
         let decoded = match decoder.decode() {
             Ok(img) => img,
@@ -373,4 +377,71 @@ pub unsafe extern "C" fn aredoko_render_thumbnail(
         *out_len = len;
         OK
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_exif_orientation_finds_chunk_after_idat_and_skips_overflow() {
+        let mut png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        // Dummy IDAT chunk (length 4)
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&[1, 2, 3, 4]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        // Minimal TIFF IFD with Orientation = 6 after IDAT
+        let tiff: [u8; 26] = [
+            b'I', b'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        png.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"eXIf");
+        png.extend_from_slice(&tiff);
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0u32.to_be_bytes());
+
+        assert_eq!(extract_exif_orientation(&png), 6);
+
+        let mut overflow = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        overflow.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow.extend_from_slice(b"tEXt");
+        overflow.extend_from_slice(&[0u8; 16]);
+        assert_eq!(extract_exif_orientation(&overflow), 1);
+    }
+
+    #[test]
+    fn render_thumbnail_allows_strip_over_16384_pixels_tall_within_pixel_budget() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 17_000);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().unwrap();
+            let raw = vec![128u8; 2 * 17_000 * 4];
+            writer.write_image_data(&raw).unwrap();
+        }
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            aredoko_render_thumbnail(
+                png_bytes.as_ptr(),
+                png_bytes.len(),
+                128,
+                16_000_000,
+                8 * 1024 * 1024,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, OK);
+        assert!(!out_ptr.is_null() && out_len > 8);
+        unsafe { crate::aredoko_free_buffer(out_ptr, out_len) };
+    }
 }

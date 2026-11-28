@@ -360,11 +360,7 @@ pub unsafe extern "C" fn aredoko_scan_tree(
                 if !is_dot {
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                         skipped_links = skipped_links.saturating_add(1);
-                    } else {
-                        let name = match wide_slice_to_string(name_w) {
-                            Ok(s) => s,
-                            Err(code) => return code,
-                        };
+                    } else if let Ok(name) = wide_slice_to_string(name_w) {
                         let rel = if rel_prefix.is_empty() {
                             name.clone()
                         } else {
@@ -410,6 +406,8 @@ pub unsafe extern "C" fn aredoko_scan_tree(
                                 }
                             }
                         }
+                    } else {
+                        ignored_files = ignored_files.saturating_add(1);
                     }
                 }
                 if FindNextFileW(handle, &mut fd) == 0 {

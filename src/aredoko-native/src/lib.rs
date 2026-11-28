@@ -60,7 +60,7 @@ pub(crate) fn ffi_guard<F: FnOnce() -> i32>(f: F) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn aredoko_native_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]

@@ -32,8 +32,10 @@ fn neumaier_finish(s: f64, c: f64) -> f64 {
 #[no_mangle]
 pub unsafe extern "C" fn aredoko_score_f32_batch(
     queries_f64: *const f64,
+    queries_f64_len: usize,
     n_queries: usize,
     vectors_f32_bytes: *const u8,
+    vectors_f32_bytes_len: usize,
     n_vectors: usize,
     dim: usize,
     normalize_vec: u8,
@@ -60,6 +62,9 @@ pub unsafe extern "C" fn aredoko_score_f32_batch(
             Some(v) => v,
             None => return ERR_INVALID_ARG,
         };
+        if queries_f64_len < queries_len {
+            return ERR_INVALID_ARG;
+        }
         let stride_bytes = match dim.checked_mul(4) {
             Some(v) => v,
             None => return ERR_INVALID_ARG,
@@ -68,6 +73,9 @@ pub unsafe extern "C" fn aredoko_score_f32_batch(
             Some(v) => v,
             None => return ERR_INVALID_ARG,
         };
+        if vectors_f32_bytes_len < total_vec_bytes {
+            return ERR_INVALID_ARG;
+        }
         let queries = std::slice::from_raw_parts(queries_f64, queries_len);
         let vec_bytes = std::slice::from_raw_parts(vectors_f32_bytes, total_vec_bytes);
         let scores_out = std::slice::from_raw_parts_mut(out_scores, n_vectors);
@@ -169,8 +177,10 @@ mod tests {
         let rc = unsafe {
             aredoko_score_f32_batch(
                 q.as_ptr(),
+                q.len(),
                 2,
                 vecs.as_ptr(),
+                vecs.len(),
                 3,
                 2,
                 1,
@@ -185,5 +195,39 @@ mod tests {
         assert!((scores[0] - 1.0).abs() < 1e-12);
         assert_eq!(best_q[2], 1);
         assert!((scores[2] - 1.0).abs() < 1e-12);
+
+        let rc_short_q = unsafe {
+            aredoko_score_f32_batch(
+                q.as_ptr(),
+                q.len() - 1,
+                2,
+                vecs.as_ptr(),
+                vecs.len(),
+                3,
+                2,
+                0,
+                scores.as_mut_ptr(),
+                best_q.as_mut_ptr(),
+                valid.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_short_q, ERR_INVALID_ARG);
+
+        let rc_short_v = unsafe {
+            aredoko_score_f32_batch(
+                q.as_ptr(),
+                q.len(),
+                2,
+                vecs.as_ptr(),
+                vecs.len() - 1,
+                3,
+                2,
+                0,
+                scores.as_mut_ptr(),
+                best_q.as_mut_ptr(),
+                valid.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_short_v, ERR_INVALID_ARG);
     }
 }

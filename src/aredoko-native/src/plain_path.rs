@@ -158,7 +158,7 @@ pub fn root_prefix_len(full_w: &[u16]) -> usize {
         && full_w[2] == b'?' as u16
         && full_w[3] == b'\\' as u16
     {
-        if full_w.len() >= 8 && full_w[5] == b':' as u16 && full_w[6] == b'\\' as u16 {
+        if full_w.len() >= 7 && full_w[5] == b':' as u16 && full_w[6] == b'\\' as u16 {
             return 7;
         }
         if full_w.len() >= 8
@@ -219,7 +219,7 @@ pub fn check_plain_full_wide(full_w: &[u16], expect_dir: bool) -> Result<(), i32
     for (i, &end) in split_points.iter().enumerate() {
         let is_target = i + 1 == count;
         let is_folder = !is_target || expect_dir;
-        let prefix = with_nul(&full_w[..end]);
+        let prefix = to_extended_wide_nul(&full_w[..end]);
         let attrs = unsafe { GetFileAttributesW(prefix.as_ptr()) };
         if attrs == INVALID_FILE_ATTRIBUTES {
             let err = unsafe { GetLastError() };
@@ -353,9 +353,8 @@ pub fn check_rel_path_components(root_w: &[u16], rel_posix: &str) -> Result<Vec<
         }
         buf.extend(part.encode_utf16());
         let is_file = idx + 1 == parts.len();
-        buf.push(0);
-        let attrs = unsafe { GetFileAttributesW(buf.as_ptr()) };
-        buf.pop();
+        let probe = to_extended_wide_nul(&buf);
+        let attrs = unsafe { GetFileAttributesW(probe.as_ptr()) };
         if attrs == INVALID_FILE_ATTRIBUTES {
             let err = unsafe { GetLastError() };
             if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
@@ -374,8 +373,7 @@ pub fn check_rel_path_components(root_w: &[u16], rel_posix: &str) -> Result<Vec<
             return Err(ERR_NOT_PLAIN);
         }
     }
-    buf.push(0);
-    Ok(buf)
+    Ok(to_extended_wide_nul(&buf))
 }
 
 pub fn check_plain_dir_node(dir_w_no_nul: &[u16]) -> Result<(), i32> {
@@ -421,3 +419,19 @@ pub fn child_wide(dir_w: &[u16], child_w_no_nul: &[u16]) -> Vec<u16> {
 }
 
 pub fn _unused_path_ref(_p: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_prefix_len_handles_extended_and_short_roots() {
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(root_prefix_len(&to_u16(r"\\?\C:\")), 7);
+        assert_eq!(root_prefix_len(&to_u16(r"\\?\C:\foo")), 7);
+        assert_eq!(root_prefix_len(&to_u16(r"C:\")), 3);
+        assert_eq!(root_prefix_len(&to_u16(r"C:\foo")), 3);
+        assert_eq!(root_prefix_len(&to_u16(r"\\?\UNC\server\share\dir")), 21);
+        assert_eq!(root_prefix_len(&to_u16(r"\\server\share\dir")), 15);
+    }
+}

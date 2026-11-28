@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from library_index import (_excluded, _reparse, is_folder_book, folder_signature,
                            FOLDER_ROOT, FOLDER_IMAGES)
+from storage_lease import win_long_path
 from page_identity import describe_page
 from image_animations import (AnimationInspector, AnimationUnavailable,
                               MAX_LARGE_IMAGE_BYTES, MAX_STREAM_IMAGE_BYTES, MAX_ANIMATION_FRAMES,
@@ -87,6 +88,14 @@ def natural_key(name):
         return (1, len(digits), digits)
     return tuple(part_key(part) for part in re.split(r'(\d+)', name))
 
+def _strip_extended_prefix(path):
+    raw = os.fspath(path)
+    if raw.startswith('\\\\?\\UNC\\'):
+        return Path('\\\\' + raw[8:])
+    if raw.startswith('\\\\?\\'):
+        return Path(raw[4:])
+    return path
+
 def _safe_path(root, relative, root_cache=None, return_info=False):
     parts = PurePosixPath(relative).parts
     if not parts or PurePosixPath(relative).is_absolute() or '..' in parts or '\\' in relative:
@@ -100,22 +109,24 @@ def _safe_path(root, relative, root_cache=None, return_info=False):
     # Cache resolution only: filesystem ancestors can change independently
     # of catalog._state_epoch between two books in the same search batch.
     for component in root_chain:
-        info = component.stat(follow_symlinks=False)
+        info = win_long_path(component).stat(follow_symlinks=False)
         if _reparse(info) or stat.S_ISLNK(info.st_mode):
             raise PreviewUnavailable('Linked locations are not previewed')
     source = root_path.joinpath(*parts)
     for i in range(1, len(parts) + 1):
         component = root_path.joinpath(*parts[:i])
-        info = component.stat(follow_symlinks=False)
+        info = win_long_path(component).stat(follow_symlinks=False)
         if _reparse(info) or stat.S_ISLNK(info.st_mode):
             raise PreviewUnavailable('Linked locations are not previewed')
     if resolved_root is None:
-        resolved_root = root_path.resolve(strict=True)
+        resolved_root = _strip_extended_prefix(win_long_path(root_path).resolve(strict=True))
         if root_cache is not None:
             root_cache[root] = (root_path, root_chain, resolved_root)
-    if not source.resolve(strict=True).is_relative_to(resolved_root):
+    resolved_source = _strip_extended_prefix(win_long_path(source).resolve(strict=True))
+    if not resolved_source.is_relative_to(resolved_root):
         raise PreviewUnavailable('Location outside root')
-    return (source, info) if return_info else source
+    result_path = win_long_path(source)
+    return (result_path, info) if return_info else result_path
 
 def _zip_directory_limit(file):
     """Inspect the end record before ZipFile allocates the central directory.

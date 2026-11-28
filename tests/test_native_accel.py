@@ -27,8 +27,8 @@ from ai_vectors import normalized
 from library_index import LibraryIndex
 import managed_ai_runtime as managed
 import native_accel
-from previews import PreviewReader, PreviewUnavailable
-from storage_lease import StoragePathError
+from previews import PreviewReader, PreviewUnavailable, _safe_path
+from storage_lease import StoragePathError, plain_path
 import test_ai_runtime as runtime_fixtures
 from thumbnail_cache import ThumbnailCache
 
@@ -116,6 +116,12 @@ class NativeAccelTests(unittest.TestCase):
             self.assertEqual(valid_n[idx], ev, idx)
             if ev:
                 self.assertEqual(scores_n[idx].hex(), es.hex(), idx)
+
+        # Short buffer must be rejected at Python/FFI boundary without crash
+        with self.assertRaises(ValueError):
+            native_accel.score_f32_batch([queries[0]], packed[:-4], len(raw_vecs), dim, normalize_vec=False)
+        with self.assertRaises(ValueError):
+            native_accel.score_f32_batch([queries[0][:dim - 1]], packed, len(raw_vecs), dim, normalize_vec=False)
 
     def test_thumbnail_formats_exif_orientations_and_fallbacks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -266,13 +272,27 @@ class NativeAccelTests(unittest.TestCase):
                     cur = cur.rsplit('\\', 1)[0]
             self.addCleanup(_cleanup_deep)
 
+            expected_deep_rel = f'{seg}/{seg}/{seg}/{seg}/deep.png'
+            plain_deep = plain_path(os.path.abspath(deep_dir_str) + '\\deep.png')
+            with plain_deep.open('rb') as fh:
+                self.assertEqual(fh.read(), b'deep')
+            safe_deep = _safe_path(str(media), expected_deep_rel)
+            with safe_deep.open('rb') as fh:
+                self.assertEqual(fh.read(), b'deep')
+            listed = native_accel.list_plain_files(media)
+            self.assertIn(expected_deep_rel, listed)
+            native_accel.verify_manifest(
+                media,
+                [{'path': expected_deep_rel, 'bytes': 4, 'sha256': hashlib.sha256(b'deep').hexdigest()}],
+            )
+
             locked = media / 'System Volume Information'
             locked.mkdir()
             (locked / 'hidden.png').write_bytes(b'secret')
 
             # Deny read/list permission on `locked` for Everyone (*S-1-1-0).
             acl_applied = subprocess.run(
-                ['icacls', str(locked), '/deny', '*S-1-1-0:(OI)(CI)(R)'],
+                ['icacls', str(locked), '/deny', '*S-1-1-0:(OI)(CI)(RD)'],
                 capture_output=True, text=True, check=False,
             )
             def _restore_acl():
@@ -280,44 +300,44 @@ class NativeAccelTests(unittest.TestCase):
                     ['icacls', str(locked), '/remove:d', '*S-1-1-0'],
                     capture_output=True, text=True, check=False,
                 )
-            self.addCleanup(_restore_acl)
+            try:
+                native_res = native_accel.scan_tree(
+                    media, None, (), recursive=True, folder_books=False,
+                )
+                native_rels = {rel for rel, _, _, _ in native_res.items}
+                self.assertIn('visible.png', native_rels)
+                self.assertIn(expected_deep_rel, native_rels)
 
-            native_res = native_accel.scan_tree(
-                media, None, (), recursive=True, folder_books=False,
-            )
-            native_rels = {rel for rel, _, _, _ in native_res.items}
-            self.assertIn('visible.png', native_rels)
-            expected_deep_rel = f'{seg}/{seg}/{seg}/{seg}/deep.png'
-            self.assertIn(expected_deep_rel, native_rels)
+                if acl_applied.returncode == 0:
+                    try:
+                        os.listdir(locked)
+                        acl_enforced = False
+                    except PermissionError:
+                        acl_enforced = True
+                    if acl_enforced:
+                        self.assertIn(('System Volume Information', True), native_res.skipped_access_denied)
+                        self.assertNotIn('System Volume Information/hidden.png', native_rels)
 
-            if acl_applied.returncode == 0:
-                try:
-                    os.listdir(locked)
-                    acl_enforced = False
-                except PermissionError:
-                    acl_enforced = True
-                if acl_enforced:
-                    self.assertIn(('System Volume Information', True), native_res.skipped_access_denied)
-                    self.assertNotIn('System Volume Information/hidden.png', native_rels)
-
-                    rust_db = LibraryIndex(base / 'rust.sqlite')
-                    py_db = LibraryIndex(base / 'py.sqlite')
-                    r1 = rust_db.add_root(media)
-                    r2 = py_db.add_root(media)
-                    rep_rust = rust_db.scan(r1)
-                    with patch.dict(os.environ, {'AREDOKO_DISABLE_NATIVE_ACCEL': '1'}):
-                        try:
-                            rep_py = py_db.scan(r2)
-                        except OSError:
-                            rep_py = None
-                    self.assertEqual(rep_rust['skipped_access_denied'], 1)
-                    self.assertEqual(
-                        rep_rust['access_denied_entries'],
-                        [{'relative_path': 'System Volume Information', 'is_dir': True}],
-                    )
-                    if rep_py is not None:
-                        self.assertEqual(rep_rust['skipped_access_denied'], rep_py['skipped_access_denied'])
-                        self.assertEqual(rep_rust['access_denied_entries'], rep_py['access_denied_entries'])
+                        rust_db = LibraryIndex(base / 'rust.sqlite')
+                        py_db = LibraryIndex(base / 'py.sqlite')
+                        r1 = rust_db.add_root(media)
+                        r2 = py_db.add_root(media)
+                        rep_rust = rust_db.scan(r1)
+                        with patch.dict(os.environ, {'AREDOKO_DISABLE_NATIVE_ACCEL': '1'}):
+                            try:
+                                rep_py = py_db.scan(r2)
+                            except OSError:
+                                rep_py = None
+                        self.assertEqual(rep_rust['skipped_access_denied'], 1)
+                        self.assertEqual(
+                            rep_rust['access_denied_entries'],
+                            [{'relative_path': 'System Volume Information', 'is_dir': True}],
+                        )
+                        if rep_py is not None:
+                            self.assertEqual(rep_rust['skipped_access_denied'], rep_py['skipped_access_denied'])
+                            self.assertEqual(rep_rust['access_denied_entries'], rep_py['access_denied_entries'])
+            finally:
+                _restore_acl()
 
     def test_runtime_verification_parity_callbacks_and_security_guards(self):
         with tempfile.TemporaryDirectory() as td:

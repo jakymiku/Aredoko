@@ -133,8 +133,8 @@ def _configure(lib):
     lib.aredoko_render_thumbnail.restype = c_int32
 
     lib.aredoko_score_f32_batch.argtypes = [
-        POINTER(c_double), c_size_t,
-        c_char_p, c_size_t, c_size_t,
+        POINTER(c_double), c_size_t, c_size_t,
+        c_void_p, c_size_t, c_size_t, c_size_t,
         c_uint8,
         POINTER(c_double), POINTER(c_uint32), POINTER(c_uint8),
     ]
@@ -169,7 +169,7 @@ def _get_lib():
                     checked = plain_path(candidate)
                     lib = ctypes.CDLL(str(checked))
                     _configure(lib)
-                    if lib.aredoko_native_version() == 1:
+                    if lib.aredoko_native_version() == 2:
                         chosen = lib
                         _LIB_PATH = checked
                         break
@@ -368,6 +368,10 @@ def score_f32_batch(queries, blobs_bytes: bytes, n_vectors: int, dim: int, *, no
     flat_q = array('d')
     for q in queries:
         flat_q.extend(q)
+    if len(flat_q) != n_queries * dim:
+        raise ValueError('Query dimension mismatch')
+    if len(blobs_bytes) < n_vectors * dim * 4:
+        raise ValueError('Vector buffer smaller than expected')
     q_buf = (c_double * len(flat_q)).from_buffer(flat_q)
     out_scores = array('d', [0.0]) * n_vectors
     out_best_q = array('I', [0]) * n_vectors
@@ -378,8 +382,8 @@ def score_f32_batch(queries, blobs_bytes: bytes, n_vectors: int, dim: int, *, no
     v_buf = (c_uint8 * n_vectors).from_buffer(out_valid)
 
     rc = lib.aredoko_score_f32_batch(
-        q_buf, n_queries,
-        blobs_bytes, n_vectors, dim,
+        q_buf, len(flat_q), n_queries,
+        blobs_bytes, len(blobs_bytes), n_vectors, dim,
         1 if normalize_vec else 0,
         s_buf, bq_buf, v_buf,
     )

@@ -15,11 +15,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::plain_path::{
     check_file_handle_nlink, check_plain_dir, check_plain_dir_node, check_rel_path_components,
-    child_wide, open_for_meta, open_plain_file_for_read, wide_slice_to_string, with_nul,
+    child_wide, open_for_meta, open_plain_file_for_read, to_extended_wide_nul,
+    wide_slice_to_string,
 };
 use crate::{
     clear_out, ffi_guard, vec_to_raw, write_err, ERR_CANCELLED, ERR_CHANGED, ERR_INVALID_ARG,
-    ERR_IO, ERR_LINK_REJECTED, ERR_OBSERVER, OK,
+    ERR_IO, ERR_LINK_REJECTED, ERR_OBSERVER, ERR_PANIC, OK,
 };
 
 pub type CancelCb = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
@@ -63,7 +64,7 @@ fn parse_manifest(raw: &[u8]) -> Result<Vec<ManifestEntry<'_>>, i32> {
         pos += 32;
         let path_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if path_len == 0 || path_len > 2048 || raw.len() - pos < path_len {
+        if path_len == 0 || path_len > 65536 || raw.len() - pos < path_len {
             return Err(ERR_INVALID_ARG);
         }
         let rel = std::str::from_utf8(&raw[pos..pos + path_len]).map_err(|_| ERR_INVALID_ARG)?;
@@ -282,22 +283,37 @@ pub unsafe extern "C" fn aredoko_verify_manifest(
                     VerifyMsg::AllDone => true,
                 }
             };
-            if let Ok(m) = first {
-                if handle_msg(m) {
-                    finished = true;
-                }
-                let mut drained = 0usize;
-                while !finished && drained < 512 {
-                    match rx.try_recv() {
-                        Ok(m2) => {
-                            if handle_msg(m2) {
+            let mut disconnected = false;
+            match first {
+                Ok(m) => {
+                    if handle_msg(m) {
+                        finished = true;
+                    }
+                    let mut drained = 0usize;
+                    while !finished && drained < 512 {
+                        match rx.try_recv() {
+                            Ok(m2) => {
+                                if handle_msg(m2) {
+                                    finished = true;
+                                }
+                                drained += 1;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
                                 finished = true;
                             }
-                            drained += 1;
                         }
-                        Err(_) => break,
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    finished = true;
+                }
+            }
+            if disconnected && final_res.is_ok() {
+                final_res = Err((ERR_PANIC, String::new()));
             }
             if final_res.is_ok()
                 && changed
@@ -388,7 +404,7 @@ pub unsafe extern "C" fn aredoko_list_plain_files(
                 write_err(out_err_ptr, out_err_len, &rel_prefix);
                 return code;
             }
-            let pattern = with_nul(&child_wide(&dir_w, &[b'*' as u16]));
+            let pattern = to_extended_wide_nul(&child_wide(&dir_w, &[b'*' as u16]));
             let mut fd: WIN32_FIND_DATAW = std::mem::zeroed();
             let handle = FindFirstFileExW(
                 pattern.as_ptr(),
@@ -427,7 +443,16 @@ pub unsafe extern "C" fn aredoko_list_plain_files(
                 if !is_dot {
                     let name = match wide_slice_to_string(name_w) {
                         Ok(s) => s,
-                        Err(code) => return code,
+                        Err(code) => {
+                            let lossy_name = String::from_utf16_lossy(name_w);
+                            let lossy_rel = if rel_prefix.is_empty() {
+                                lossy_name
+                            } else {
+                                format!("{}/{}", rel_prefix, lossy_name)
+                            };
+                            write_err(out_err_ptr, out_err_len, &lossy_rel);
+                            return code;
+                        }
                     };
                     let rel = if rel_prefix.is_empty() {
                         name.clone()
@@ -446,7 +471,7 @@ pub unsafe extern "C" fn aredoko_list_plain_files(
                             stack.push((abs_w, rel));
                         }
                     } else {
-                        let abs_nul = with_nul(&abs_w);
+                        let abs_nul = to_extended_wide_nul(&abs_w);
                         if let Err(code) = check_file_handle_nlink(&abs_nul) {
                             write_err(out_err_ptr, out_err_len, &rel);
                             return code;
