@@ -24,6 +24,7 @@ internal static class ViewerOptions
     public static void SaveLibraryView(bool tiles)=>SaveValue(Value with {LibraryTiles=tiles});
     public static void SaveLibraryItemScale(int scale)=>SaveValue(Value with {LibraryItemScale=ViewerInputSettings.NormalizeScale(scale)});
     public static void SaveAISetupFeatures(int selection)=>SaveValue(Value with{AISetupFeatures=AISetupSelection.Normalize(selection)});
+    public static void SaveMaxLogMb(int maxLogMb)=>SaveValue(Value with{MaxLogMb=ViewerInputSettings.NormalizeMaxLogMb(maxLogMb)});
     public static void SavePresentation(bool enlarge,bool controls,bool loop)=>SaveValue(Value with{EnlargeSmallImages=enlarge,AlwaysShowControls=controls,LoopBookPages=loop});
     private static void SaveValue(ViewerInputSettings next){next.Save(path);Value=next;}
 }

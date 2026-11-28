@@ -24,8 +24,9 @@ internal sealed class VideoPreparationPanel : IDisposable
     private bool disposed,observing,command;
     private long version;
     public Expander Content {get;}
+    public FrameworkElement RootElement {get;}
 
-    public VideoPreparationPanel(VideoContentClient client,Func<JsonObject> conditions)
+    public VideoPreparationPanel(VideoContentClient client,Func<JsonObject> conditions,bool wrapInExpander=true)
     {
         this.client=client;this.conditions=conditions;
         var panel=new StackPanel{Spacing=8};
@@ -42,8 +43,10 @@ internal sealed class VideoPreparationPanel : IDisposable
         panel.Children.Add(stateRow);
         var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
         actions.Children.Add(start);actions.Children.Add(cancel);panel.Children.Add(actions);
-        Content=new Expander{Header=AppText.L("動画の場面", "Video Scenes"),Content=panel,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-        AutomationProperties.SetAutomationId(Content,"VideoContentOptions");
+        Content=new Expander{Header=AppText.L("動画の場面", "Video Scenes"),Content=wrapInExpander?panel:new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        var card=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=new StackPanel{Spacing=8,Children={new TextBlock{Text=AppText.L("動画の場面", "Video Scenes"),Style=(Style)Application.Current.Resources["BodyStrongTextBlockStyle"]},panel}}};
+        RootElement=wrapInExpander?Content:card;
+        AutomationProperties.SetAutomationId(RootElement,"VideoContentOptions");
         AutomationProperties.SetAutomationId(status,"VideoContentStatus");
         AutomationProperties.SetAutomationId(currentItem,"VideoContentCurrentItem");
         AutomationProperties.SetAutomationId(progress,"VideoContentProgress");
@@ -52,17 +55,30 @@ internal sealed class VideoPreparationPanel : IDisposable
         AutomationProperties.SetAutomationId(cancel,"CancelVideoContent");
         ToolTipService.SetToolTip(start,AppText.L("作成済みの動画は再利用します。残りがある場合はもう一度押すと続きへ進みます", "Already indexed videos are reused. Click again to process remaining items."));
         ToolTipService.SetToolTip(cancel,AppText.L("完了分は保存済みです。処理中の動画のみ次回やり直します", "Completed videos are saved. Only the active video will re-run next time."));
-        Content.Expanding+=async(_,_)=>{if(disposed)return;timer.Start();await RefreshAsync();};
-        Content.SizeChanged+=(_,args)=>
+        if(wrapInExpander)
         {
-            if(!disposed&&Content.IsExpanded&&args.NewSize.Height>args.PreviousSize.Height)Content.StartBringIntoView();
-        };
-        Content.Collapsed+=(_,_)=>timer.Stop();
+            Content.Expanding+=async(_,_)=>{if(disposed)return;timer.Start();await RefreshAsync();};
+            Content.SizeChanged+=(_,args)=>
+            {
+                if(!disposed&&Content.IsExpanded&&args.NewSize.Height>args.PreviousSize.Height)Content.StartBringIntoView();
+            };
+            Content.Collapsed+=(_,_)=>timer.Stop();
+        }
         timer.Tick+=Tick;
         start.Click+=async(_,_)=>await CommandAsync(true);
         cancel.Click+=async(_,_)=>await CommandAsync(false);
-        status.Text=AppText.L("展開すると動画の準備状況を確認できます。", "Expand to check video preparation status.");
+        status.Text=wrapInExpander
+            ? AppText.L("展開すると動画の準備状況を確認できます。", "Expand to check video preparation status.")
+            : AppText.L("動画の準備状況を確認しています…", "Checking video preparation status…");
     }
+
+    public async Task StartObservingAsync()
+    {
+        if(disposed)return;
+        if(!timer.IsEnabled)timer.Start();
+        await RefreshAsync();
+    }
+    public void StopObserving()=>timer.Stop();
 
     private async void Tick(object? sender,object e)=>await RefreshAsync();
     private void Apply(VideoContentStatus value)

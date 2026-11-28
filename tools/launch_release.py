@@ -282,6 +282,11 @@ def launch(root, data, settings, *, progress=None, startup_pipe=None, force_full
 
 
 def _launch_once(root,data,settings,*,progress=None,startup_pipe=None,force_full=False,preferences_path=None,explicit_profile=False,runtime_data=None):
+    try:
+        from log_manager import load_log_config, enforce_log_limit
+        enforce_log_limit(data / 'logs', load_log_config(data)['max_log_mb'])
+    except Exception:
+        pass
     instance = secrets.token_hex(16)
     logs = data / 'logs' / (time.strftime('%Y%m%d-%H%M%S') + '-' + instance)
     storage_parent(logs / 'launcher.log');plain_path(logs, directory=True)
@@ -291,7 +296,8 @@ def _launch_once(root,data,settings,*,progress=None,startup_pipe=None,force_full
     from ai_runtime_preferences import runtime_python
     values['ai_python']=str(runtime_python(settings, values['ai_python'], data/'unavailable-ai-runtime/python.exe'))
     backend = [str(root / 'runtime/python/python.exe'), '-B', '-u', str(root / 'backend/app/production_server.py'),
-               '--instance-id', instance, '--exit-on-stdin-close', '--ai-ranking', values.get('ai_ranking', 'mean-rrf')]
+               '--instance-id', instance, '--exit-on-stdin-close', '--ai-ranking', values.get('ai_ranking', 'mean-rrf'),
+               '--logs-dir', str(data / 'logs'), '--session-logs-dir', str(logs)]
     for key, option in PATH_OPTIONS.items():
         if key in values:backend += [option, values[key]]
     pending=get_restore_pending_info(data)

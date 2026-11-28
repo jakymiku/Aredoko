@@ -682,7 +682,7 @@
     <Grid x:Name="SettingsHubView" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed" Margin="0,0,12,0" RowSpacing="12" AutomationProperties.AutomationId="SettingsDialog" AutomationProperties.Name="設定">
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
      <Grid Padding="0,0,12,0">
-      <Grid ColumnSpacing="12" MaxWidth="880" HorizontalAlignment="Stretch">
+      <Grid ColumnSpacing="12" MaxWidth="1040" HorizontalAlignment="Stretch">
        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
        <Button x:Name="CloseSettingsButton" Grid.Column="0" Content="← 作品一覧へ戻る" Padding="10,5" Style="{StaticResource UnselectedSegmentButtonStyle}" Click="CloseSettings_Click" AutomationProperties.Name="閉じる" AutomationProperties.AutomationId="CloseButton"/>
        <Border Grid.Column="1" Width="1" Height="20" VerticalAlignment="Center" Background="{ThemeResource CardStrokeColorDefaultBrush}"/>
@@ -701,7 +701,7 @@
      </Grid>
      <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled" AutomationProperties.Name="設定項目" AutomationProperties.AutomationId="SettingsScroll">
       <Grid HorizontalAlignment="Stretch" Padding="0,0,12,20">
-       <StackPanel Spacing="16" MaxWidth="880" HorizontalAlignment="Stretch">
+       <StackPanel Spacing="16" MaxWidth="1040" HorizontalAlignment="Stretch">
        <TextBlock x:Name="SettingsInstantStatus" Text="変更した設定はすぐに反映されます" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.LiveSetting="Polite" AutomationProperties.AutomationId="TxtSettingsStatus"/>
        <StackPanel x:Name="SettingsSectionAI" Spacing="8">
         <TextBlock Text="AI検索の準備状況" Style="{StaticResource SubtitleTextBlockStyle}"/>
@@ -743,6 +743,8 @@
             <StackPanel Orientation="Horizontal" Spacing="8">
              <Button x:Name="SettingsAIBuildButton" Content="✨ AI検索データを作成" Style="{StaticResource AccentButtonStyle}" Visibility="Collapsed" Click="SettingsAIBuild_Click" AutomationProperties.AutomationId="BtnSettingsAIBuild"/>
              <Button x:Name="SettingsAICancelButton" Content="中止" Visibility="Collapsed" Click="SettingsAICancel_Click" AutomationProperties.AutomationId="BtnSettingsAICancel"/>
+             <Button x:Name="SettingsAISkipViewButton" Content="⚠ スキップ詳細を見る" Visibility="Collapsed" Click="SettingsAISkipView_Click" AutomationProperties.AutomationId="BtnSettingsAISkipView"/>
+             <Button x:Name="SettingsAISkipRetryButton" Content="↻ スキップ分を再試行" Visibility="Collapsed" Click="SettingsAISkipRetry_Click" AutomationProperties.AutomationId="BtnSettingsAISkipRetry"/>
              <Button x:Name="SettingsAIIndexButton" Content="AI検索を設定" Style="{StaticResource AccentButtonStyle}" Click="SettingsAIIndex_Click" AutomationProperties.AutomationId="BtnAIIndex"/>
              <Button x:Name="SettingsAIOpenFoldersButton" Content="📁 登録フォルダを開く" Click="SettingsOpenFolders_Click" AutomationProperties.AutomationId="BtnSettingsAIOpenFolders"/>
             </StackPanel>
@@ -760,6 +762,9 @@
           <CheckBox x:Name="SettingsVerifyAIRuntimeCheck" IsEnabled="False" Content="起動時にAI環境の整合性を確認する" ToolTipService.ToolTip="破損による起動エラーを防ぐため起動時に確認します" Checked="SettingsInstantPreference_Changed" Unchecked="SettingsInstantPreference_Changed" AutomationProperties.Name="起動時にAI環境の確認を行う" AutomationProperties.AutomationId="ChkVerifyAIRuntime"/>
          </StackPanel>
         </Border>
+        <StackPanel x:Name="SettingsSectionAIDetails" Spacing="12" Visibility="Collapsed">
+         <StackPanel x:Name="SettingsAIDetailsHost" Spacing="12"/>
+        </StackPanel>
        </StackPanel>
        <StackPanel x:Name="SettingsSectionGeneral" Spacing="8">
         <TextBlock Text="表示と操作" Style="{StaticResource SubtitleTextBlockStyle}"/>
@@ -901,6 +906,31 @@
            </StackPanel>
           </Button>
          </Grid>
+        </Border>
+        <Border Style="{StaticResource AredokoSurfaceStyle}">
+         <StackPanel Spacing="10">
+          <TextBlock Text="ログの表示と容量管理" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          <TextBlock x:Name="SettingsLogUsageText" Text="ログ使用量を確認しています…" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="TxtLogUsage"/>
+          <StackPanel Orientation="Horizontal" Spacing="8">
+           <ComboBox x:Name="SettingsMaxLogSizeCombo" Header="ログファイルの最大容量" MinWidth="180" SelectionChanged="SettingsMaxLogSize_Changed" AutomationProperties.AutomationId="SettingsMaxLogSize">
+            <ComboBoxItem Content="10 MB" Tag="10"/>
+            <ComboBoxItem Content="25 MB" Tag="25"/>
+            <ComboBoxItem Content="50 MB" Tag="50"/>
+            <ComboBoxItem Content="100 MB" Tag="100"/>
+            <ComboBoxItem Content="200 MB" Tag="200"/>
+            <ComboBoxItem Content="500 MB" Tag="500"/>
+           </ComboBox>
+           <Button x:Name="SettingsPruneLogsButton" Content="古いログを整理" VerticalAlignment="Bottom" Click="SettingsPruneLogs_Click" AutomationProperties.AutomationId="BtnPruneLogs"/>
+           <Button x:Name="SettingsOpenLogFolderButton" Content="ログフォルダを開く" VerticalAlignment="Bottom" Click="SettingsOpenLogFolder_Click" AutomationProperties.AutomationId="BtnOpenLogFolder"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Spacing="8">
+           <ComboBox x:Name="SettingsLogFileCombo" Header="表示するログ" MinWidth="280" SelectionChanged="SettingsLogFile_Changed" AutomationProperties.AutomationId="SettingsLogFile"/>
+           <Button x:Name="SettingsReloadLogButton" Content="再読込" VerticalAlignment="Bottom" Click="SettingsReloadLog_Click" AutomationProperties.AutomationId="BtnReloadLog"/>
+           <Button x:Name="SettingsCopyLogButton" Content="マスクしてコピー" VerticalAlignment="Bottom" Click="SettingsCopyLog_Click" AutomationProperties.AutomationId="BtnCopyLog"/>
+          </StackPanel>
+          <TextBlock x:Name="SettingsLogStatusText" Text="" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="TxtLogStatus"/>
+          <TextBox x:Name="SettingsLogContentBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" Height="320" FontFamily="Consolas, Cascadia Code, monospace" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.AutomationId="TxtLogViewer"/>
+         </StackPanel>
         </Border>
        </StackPanel>
       </StackPanel>

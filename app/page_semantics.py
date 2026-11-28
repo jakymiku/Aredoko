@@ -482,6 +482,11 @@ class PageVectors:
 
     def index_all_pages(self, item_id, scope):
         """Index any uncached internal pages of a book/archive in bounded batches."""
+        did_infer, _ = self.index_all_pages_detailed(item_id, scope)
+        return did_infer
+
+    def index_all_pages_detailed(self, item_id, scope):
+        """Index any uncached internal pages of a book/archive, returning (did_infer, skip_info)."""
         ai = self.ai
         if ai.cancel.is_set():
             raise InterruptedError()
@@ -496,7 +501,7 @@ class PageVectors:
                 'SELECT page_id, page FROM page_entries WHERE snapshot_id=? ORDER BY page',
                 (head['id'],))]
         if not entries:
-            return False
+            return False, ('archive_no_images', 'アーカイブ内に対象の画像ページがありません')
         with ai.store.connect() as db:
             ready = {
                 pid for pid, data in db.execute(
@@ -506,7 +511,7 @@ class PageVectors:
             }
         missing = [p for p in entries if p['page_id'] not in ready]
         if not missing:
-            return False
+            return False, None
         local_state = {'scope': scope, 'processed': 0, 'total': len(missing), 'reused': 0, 'skipped': 0}
         mode = getattr(ai, '_index_mode', 'normal')
         chunk_size = 64 if mode == 'turbo' else MAX_PAGES
@@ -541,7 +546,12 @@ class PageVectors:
                 finally:
                     if next_future is not None:
                         next_future.cancel()
-        return True
+        if local_state['skipped'] > 0:
+            return True, (
+                'partial_pages_unreadable',
+                f"一部ページ（{local_state['skipped']} / {len(entries)} ページ）が破損または上限超過のためスキップされました",
+            )
+        return True, None
 
     def rank(self, rows, query, *, check=None):
         """One best page per current book. Metadata checks only; no image decode."""

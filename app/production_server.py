@@ -18,6 +18,7 @@ import zipfile
 import sqlite3
 from ai_process import EncoderProcess, AIUnavailable
 from ai_search import AISearch, AIBusy, MAX_ITEMS
+from log_manager import load_log_config, save_log_config, enforce_log_limit, list_logs, read_log_tail
 from ai_score_spool import SearchCancelled
 from search_requests import SearchRequestConflict,SearchRequests
 from ai_profiles import load_profile, ModelProfile
@@ -78,6 +79,8 @@ class DisabledAI:
     def search(self,*args,**kwargs): raise AIUnavailable(self.status()['error'])
     def similar(self,*args,**kwargs): raise AIUnavailable(self.status()['error'])
     def coverage(self,*args,**kwargs): raise AIUnavailable(self.status()['error'])
+    def skipped_report(self,*args,**kwargs): return {'total':0,'by_reason':{},'items':[]}
+    def clear_skipped(self,*args,**kwargs): return {'cleared':0}
     def cancel_build(self): return {'cancel_requested':False}
     def release(self): raise AIUnavailable(self.status()['error'])
     def close(self): pass
@@ -125,8 +128,13 @@ def create_intent(enabled=False,question_set='v2-hybrid',check_order=True,*,ai_p
         return SearchIntent(LayaProcess(worker_python(repo,ai_python),laya_model_path(repo,models_root=models_root),question_set=question_set,check_order=check_order)) if enabled else SearchIntent()
     except (ValueError,OSError):return SearchIntent()
 
-def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=None,text_extractor=None,*,instance_id=None,runtime_preferences=None,tagger_profile_paths=(),active_tagger_profile=None,restore_handoff=None,acquisition_specs=(),thumbnail_disk_path=None,audio_feature=None,video_feature=None):
+def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=None,text_extractor=None,*,instance_id=None,runtime_preferences=None,tagger_profile_paths=(),active_tagger_profile=None,restore_handoff=None,acquisition_specs=(),thumbnail_disk_path=None,audio_feature=None,video_feature=None,logs_dir=None,session_logs_dir=None):
     ai=ai or create_ai(catalog)
+    if logs_dir is not None and isinstance(ai,AISearch):
+        ai.logs_dir=logs_dir
+        ai.data_dir=catalog.path.parent
+    effective_logs_dir=Path(logs_dir) if logs_dir is not None else (catalog.path.parent/'logs')
+    effective_data_dir=catalog.path.parent
     audio=audio_feature if audio_feature is not None else AudioDirectFeature(catalog,ai)
     video=video_feature if video_feature is not None else VideoDirectFeature(catalog,ai)
     intent=intent or SearchIntent()
@@ -636,6 +644,37 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     try:return self.send(200,cache_jobs.describe() if path.endswith('runtime-cache') else cache_jobs.snapshot())
                     except (ValueError,OSError,KeyError):return self.send(409,{'error':'キャッシュの状態を確認できません。AI環境の設定を確認してください。'})
                 if path=='/api/library/ai/status': return self.send(200,ai.status())
+                if path=='/api/library/ai/skipped':
+                    try:
+                        args=parse_qs(urlparse(self.path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=3)
+                        if set(args)-{'reason','limit','offset'} or any(len(v)!=1 for v in args.values()):
+                            raise ValueError('Invalid skipped query')
+                        reason=args.get('reason',[''])[0]
+                        limit_raw=args.get('limit',['200'])[0]
+                        offset_raw=args.get('offset',['0'])[0]
+                        if not limit_raw.isascii() or not limit_raw.isdigit() or not offset_raw.isascii() or not offset_raw.isdigit():
+                            raise ValueError('Invalid skipped paging')
+                        return self.send(200,ai.skipped_report(reason=reason,limit=int(limit_raw),offset=int(offset_raw)))
+                    except ValueError:return self.send(400,{'error':'Invalid skipped report query'})
+                if path=='/api/library/logs':
+                    if urlparse(self.path).query:return self.send(400,{'error':'Invalid logs query'})
+                    cfg=load_log_config(effective_data_dir)
+                    listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
+                    return self.send(200,{'logs_dir':str(effective_logs_dir),'max_log_mb':cfg['max_log_mb'],
+                        'total_bytes':listing['total_bytes'],'files':listing['files']})
+                if path=='/api/library/logs/read':
+                    try:
+                        args=parse_qs(urlparse(self.path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=2)
+                        if 'file' not in args or set(args)-{'file','max_bytes'} or any(len(v)!=1 for v in args.values()):
+                            raise ValueError('Invalid log read query')
+                        max_b=131_072
+                        if 'max_bytes' in args:
+                            raw_b=args['max_bytes'][0]
+                            if not raw_b.isascii() or not raw_b.isdigit():raise ValueError('Invalid max_bytes')
+                            max_b=int(raw_b)
+                        return self.send(200,read_log_tail(effective_logs_dir,args['file'][0],max_bytes=max_b))
+                    except FileNotFoundError:return self.send(404,{'error':'Log file not found'})
+                    except ValueError:return self.send(400,{'error':'Invalid log read request'})
                 if path=='/api/library/video-ai/status':
                     if urlparse(self.path).query:return self.send(400,{'error':'Invalid video status query'})
                     return self.send(200,video.status())
@@ -695,7 +734,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                 # Only an explicit dictionary import may carry a larger document.
                 limit=MAX_IMPORT_BYTES if self.path=='/api/library/terms/import' else 32768
                 if not 0<length<=limit: return self.reject_post(413,{'error':'Invalid body size'})
-                strict=self.path.startswith(('/api/library/ai/setup/build/','/api/library/runtime-cache/','/api/library/animation/','/api/library/results/','/api/library/shelves/','/api/library/backup/','/api/library/startup-scan/','/api/library/audio-ai/','/api/library/video-ai/','/api/library/video-audio-ai/')) or self.path in ('/api/library/ai/setup/plan','/api/library/ai/setup/select','/api/library/ai/setup/cancel','/api/library/ai/runtime-verification','/api/library/history/delete','/api/library/roots/favorite','/api/library/roots/shelves','/api/library/roots/startup-scan')
+                strict=self.path.startswith(('/api/library/ai/setup/build/','/api/library/runtime-cache/','/api/library/animation/','/api/library/results/','/api/library/shelves/','/api/library/backup/','/api/library/startup-scan/','/api/library/audio-ai/','/api/library/video-ai/','/api/library/video-audio-ai/','/api/library/logs/')) or self.path in ('/api/library/ai/setup/plan','/api/library/ai/setup/select','/api/library/ai/setup/cancel','/api/library/ai/runtime-verification','/api/library/ai/skipped/clear','/api/library/history/delete','/api/library/roots/favorite','/api/library/roots/shelves','/api/library/roots/startup-scan')
                 raw=self.rfile.read(length);self.request_body_consumed=len(raw)==length
                 body=json.loads(raw,**({'object_pairs_hook':object_pairs} if strict else {}))
                 if not isinstance(body,dict): raise ValueError('Expected an object')
@@ -1024,6 +1063,24 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     if 'scope' in body:
                         return self.send(200,ai.start(body.get('limit',MAX_ITEMS),scope=validate_scope(body['scope'])))
                     return self.send(200,ai.start(body.get('limit',MAX_ITEMS)))
+                if self.path=='/api/library/ai/skipped/clear':
+                    if set(body)-{'reason_code'}:raise ValueError('Invalid skip clear fields')
+                    return self.send(200,ai.clear_skipped(reason=body.get('reason_code','')))
+                if self.path=='/api/library/logs/config':
+                    if set(body)!={'max_log_mb'}:raise ValueError('Invalid log config fields')
+                    saved_cfg=save_log_config(effective_data_dir,body['max_log_mb'])
+                    pruned=enforce_log_limit(effective_logs_dir,saved_cfg['max_log_mb'],active_session_dir=session_logs_dir)
+                    listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
+                    return self.send(200,{'max_log_mb':saved_cfg['max_log_mb'],'total_bytes':listing['total_bytes'],
+                        'pruned_files':pruned['pruned_files'],'files':listing['files']})
+                if self.path=='/api/library/logs/prune':
+                    if set(body)-{'clear_old'} or ('clear_old' in body and type(body['clear_old']) is not bool):
+                        raise ValueError('Invalid log prune fields')
+                    cfg=load_log_config(effective_data_dir)
+                    pruned=enforce_log_limit(effective_logs_dir,cfg['max_log_mb'],active_session_dir=session_logs_dir,clear_old=body.get('clear_old',False))
+                    listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
+                    return self.send(200,{'max_log_mb':cfg['max_log_mb'],'total_bytes':listing['total_bytes'],
+                        'pruned_files':pruned['pruned_files'],'files':listing['files']})
                 if self.path=='/api/library/ai/cancel': return self.send(200,ai.cancel_build())
                 if self.path=='/api/library/ai/release':
                     if body: raise ValueError('Release takes no arguments')
@@ -1176,6 +1233,8 @@ def main():
     for field in MODEL_ROOT_FIELDS.values():parser.add_argument('--'+field.replace('_','-'),type=Path,help='Restart-only explicit model folder for this role')
     parser.add_argument('--instance-id',help='Launcher-owned session identifier')
     parser.add_argument('--restore-session-dir',type=Path,help='Owned launcher restore handoff directory')
+    parser.add_argument('--logs-dir',type=Path,help='Application logs directory')
+    parser.add_argument('--session-logs-dir',type=Path,help='Active session log directory')
     parser.add_argument('--exit-on-stdin-close',action='store_true',help='Gracefully stop when the owning launcher closes its pipe')
     parser.add_argument('--tagger-profile',type=Path,help='Optional local WD-compatible tagger profile; never downloads')
     parser.add_argument('--ai-settings',type=Path,help='Optional local settings file for developer tests')
@@ -1246,7 +1305,7 @@ def _serve(args):
             # Broken optional acquisition metadata must not disable the library.
             print('AI acquisition registry unavailable ('+type(error).__name__+')',file=sys.stderr,flush=True)
             acquisition_specs=()
-        handler=production_handler(catalog,secrets.token_urlsafe(32),ai,intent,profiles,tagger,instance_id=args.instance_id,runtime_preferences=preferences,tagger_profile_paths=(args.tagger_profile,) if args.tagger_profile else (),restore_handoff=handoff,acquisition_specs=acquisition_specs,thumbnail_disk_path=catalog.path.parent/(catalog.path.name+'.thumbs.sqlite'))
+        handler=production_handler(catalog,secrets.token_urlsafe(32),ai,intent,profiles,tagger,instance_id=args.instance_id,runtime_preferences=preferences,tagger_profile_paths=(args.tagger_profile,) if args.tagger_profile else (),restore_handoff=handoff,acquisition_specs=acquisition_specs,thumbnail_disk_path=catalog.path.parent/(catalog.path.name+'.thumbs.sqlite'),logs_dir=args.logs_dir,session_logs_dir=args.session_logs_dir)
         resources.callback(handler.audio_content.close)
         resources.callback(handler.video_content.close)
         resources.callback(close_job,handler.startup_scans)

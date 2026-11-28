@@ -19,10 +19,12 @@ public sealed partial class MainPage
     private long aiSnapshotGeneration, folderAiLatestRequestId, settingsAiLatestRequestId;
     private JsonNode? lastAiStatusData;
     private int? lastAiCovTarget, lastAiCovFresh;
-    private int lastAiBookPagesRemaining, lastAiBookTargetTotal;
+    private int lastAiCovSkipped, lastAiBookPagesRemaining, lastAiBookTargetTotal, lastAiBookPagesSkipped;
     private int lastAiUnscopedPresentTotal;
     private bool lastAiScopeInvalid, lastAiWasRunning;
     private string lastAiScopeInvalidHint="";
+    private bool logViewerPopulating;
+    private string selectedLogFileId="";
 
     private async void Navigation_ItemInvoked(NavigationView sender,NavigationViewItemInvokedEventArgs args)
     {
@@ -34,6 +36,7 @@ public sealed partial class MainPage
     private void CloseSettingsHubCore()
     {
         if(!settingsHubOpen&&SettingsHubView?.Visibility!=Visibility.Visible)return;
+        DeactivateInlineAISettings();
         settingsAiPollTimer?.Stop();
         settingsLoadLifetime?.Cancel();
         settingsLoadLifetime?.Dispose();
@@ -44,7 +47,7 @@ public sealed partial class MainPage
         ItemSearchRow.Visibility=SearchTools.Visibility=ItemListContainer.Visibility=ItemPagerRow.Visibility=Visibility.Visible;
     }
 
-    private void SetSettingsCategory(string category)
+    private void SetSettingsCategory(string category,string? aiScrollTarget=null)
     {
         currentSettingsCategory=category;
         var selected=ThemeStyle("SelectedSegmentButtonStyle");
@@ -55,15 +58,21 @@ public sealed partial class MainPage
         if(SettingsCatAIButton is not null)SettingsCatAIButton.Style=category=="ai"?selected:unselected;
         if(SettingsCatMaintenanceButton is not null)SettingsCatMaintenanceButton.Style=category=="maintenance"?selected:unselected;
         if(SettingsSectionAI is not null)SettingsSectionAI.Visibility=category is "all" or "ai"?Visibility.Visible:Visibility.Collapsed;
+        if(SettingsSectionAIDetails is not null)SettingsSectionAIDetails.Visibility=category=="ai"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionGeneral is not null)SettingsSectionGeneral.Visibility=category is "all" or "general"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionLibrary is not null)SettingsSectionLibrary.Visibility=category is "all" or "library"?Visibility.Visible:Visibility.Collapsed;
         if(SettingsSectionMaintenance is not null)SettingsSectionMaintenance.Visibility=category is "all" or "maintenance"?Visibility.Visible:Visibility.Collapsed;
-        SettingsScroll?.ChangeView(null,0,null,true);
+        if(SettingsAIIndexButton is not null)
+            SettingsAIIndexButton.Content=category=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
+        if(category=="ai")_ = ActivateInlineAISettingsAsync(aiScrollTarget);
+        else DeactivateInlineAISettings();
+        if(category is "all" or "maintenance")_ = LoadLogViewerAsync();
+        if(aiScrollTarget is null)SettingsScroll?.ChangeView(null,0,null,true);
         RestoreNavigation();
         if(ready&&settingsHubOpen)RememberCurrentLocation();
     }
 
-    private async Task OpenSettingsAsync(string? category=null)
+    private async Task OpenSettingsAsync(string? category=null,string? aiScrollTarget=null)
     {
         if(!ready||disposed||dialogOpen||saving)
         {
@@ -72,7 +81,7 @@ public sealed partial class MainPage
         }
         if(settingsHubOpen)
         {
-            if(category is not null)SetSettingsCategory(category);
+            if(category is not null)SetSettingsCategory(category,aiScrollTarget);
             return;
         }
         if(!await transitions.WaitAsync(0))
@@ -110,7 +119,7 @@ public sealed partial class MainPage
                 SettingsInstantStatus.Text=AppText.L("変更した設定はすぐに反映されます","Changes apply immediately");
             }
             finally{settingsPopulating=false;}
-            SetSettingsCategory(category??"all");
+            SetSettingsCategory(category??"all",aiScrollTarget);
             RecordNavigationLocation();
         }
         catch(Exception ex){Failure(ex);}
@@ -174,8 +183,10 @@ public sealed partial class MainPage
                     if(gen!=aiSnapshotGeneration||token.IsCancellationRequested||disposed)return false;
                     lastAiCovTarget=covData["target_total"]?.GetValue<int>();
                     lastAiCovFresh=covData["fresh_total"]?.GetValue<int>();
+                    lastAiCovSkipped=covData["skipped_total"]?.GetValue<int>()??0;
                     lastAiBookPagesRemaining=covData["book_pages_remaining_total"]?.GetValue<int>()??0;
                     lastAiBookTargetTotal=covData["book_target_total"]?.GetValue<int>()??0;
+                    lastAiBookPagesSkipped=covData["book_pages_skipped_total"]?.GetValue<int>()??0;
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested){throw;}
                 catch(Exception covEx){AppLog.Error(covEx);}
@@ -184,8 +195,10 @@ public sealed partial class MainPage
             {
                 lastAiCovTarget=null;
                 lastAiCovFresh=null;
+                lastAiCovSkipped=0;
                 lastAiBookPagesRemaining=0;
                 lastAiBookTargetTotal=0;
+                lastAiBookPagesSkipped=0;
                 lastAiUnscopedPresentTotal=0;
             }
         }
@@ -195,8 +208,10 @@ public sealed partial class MainPage
             lastAiScopeInvalidHint="";
             lastAiCovTarget=null;
             lastAiCovFresh=null;
+            lastAiCovSkipped=0;
             lastAiBookPagesRemaining=0;
             lastAiBookTargetTotal=0;
+            lastAiBookPagesSkipped=0;
             lastAiUnscopedPresentTotal=0;
         }
         return gen==aiSnapshotGeneration&&!token.IsCancellationRequested&&!disposed;
@@ -231,15 +246,21 @@ public sealed partial class MainPage
         {
             SettingsAIStep1Status.Text=AppText.L("✓ 導入済み","✓ Installed");
             SettingsAIStep2Status.Text=string.IsNullOrWhiteSpace(model)?AppText.L("✓ 使用可能","✓ Ready"):$"✓ {model}";
-            var hasUnindexed=lastAiCovTarget is int target&&lastAiCovFresh is int fresh?(target>fresh||lastAiBookPagesRemaining>0):(state is "cancelled" or "interrupted" or "failed" or "partial" or "idle");
+            var remainingItems=lastAiCovTarget is int target&&lastAiCovFresh is int fresh
+                ? Math.Max(0,target-Math.Clamp(fresh,0,Math.Max(0,target))-Math.Clamp(lastAiCovSkipped,0,Math.Max(0,target-Math.Clamp(fresh,0,Math.Max(0,target)))))
+                : -1;
+            var hasUnindexed=remainingItems>=0
+                ? (remainingItems>0||lastAiBookPagesRemaining>0)
+                : (state is "cancelled" or "interrupted" or "failed" or "partial" or "idle");
+            var hasSkipped=lastAiCovSkipped>0||lastAiBookPagesSkipped>0||(state=="complete"&&skipped>0);
             if(lastAiScopeInvalid)
             {
                 SettingsAIStep3Status.Text=AppText.L("対象範囲の要確認","Scope needs attention");
-                SettingsAINextHint.Text=string.IsNullOrWhiteSpace(lastAiScopeInvalidHint)?AppText.L("［AI検索を設定］の「対象範囲」を選び直して保存してください。","Open \"Configure AI Search\" and re-save your \"Search Scope\"."):lastAiScopeInvalidHint;
+                SettingsAINextHint.Text=string.IsNullOrWhiteSpace(lastAiScopeInvalidHint)?AppText.L("下の［AI検索の詳細設定］の「対象範囲」を選び直して保存してください。","Open \"AI Search Scope\" and re-save your search scope."):lastAiScopeInvalidHint;
             }
             else
             {
-                var (step3Text,nextHint)=AISearchStatus.SettingsDataStatus(state,processed,total,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText);
+                var (step3Text,nextHint)=AISearchStatus.SettingsDataStatus(state,processed,total,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText,lastAiCovSkipped,lastAiBookPagesSkipped);
                 SettingsAIStep3Status.Text=step3Text;
                 SettingsAINextHint.Text=nextHint;
             }
@@ -263,13 +284,20 @@ public sealed partial class MainPage
                 SettingsAICancelButton.IsEnabled=state=="running"&&!aiActionPending;
                 SettingsAICancelButton.Content=state=="cancelling"?AppText.L("中断中…","Canceling…"):AppText.L("中止","Cancel");
             }
+            if(SettingsAISkipViewButton is not null)
+                SettingsAISkipViewButton.Visibility=!running&&hasSkipped?Visibility.Visible:Visibility.Collapsed;
+            if(SettingsAISkipRetryButton is not null)
+            {
+                SettingsAISkipRetryButton.Visibility=!running&&hasSkipped?Visibility.Visible:Visibility.Collapsed;
+                SettingsAISkipRetryButton.IsEnabled=!aiActionPending;
+            }
             if(SettingsAIIndexButton is not null)
             {
-                SettingsAIIndexButton.Content=AppText.L("AI検索を設定","Configure AI");
+                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
                 SettingsAIIndexButton.Style=(SettingsAIBuildButton?.Visibility==Visibility.Visible||running)?defaultButton:accent;
             }
             if(SettingsAIStatusArt is not null)
-                VisualAssets.State(SettingsAIStatusArt,running?"indexing":state=="failed"?"error":(!lastAiScopeInvalid&&lastAiCovTarget is int ct&&lastAiCovFresh==ct&&ct>0&&lastAiBookPagesRemaining==0)?"completed":"greeting");
+                VisualAssets.State(SettingsAIStatusArt,running?"indexing":state=="failed"?"error":(!lastAiScopeInvalid&&remainingItems==0&&lastAiBookPagesRemaining==0&&(lastAiCovTarget??0)>0)?"completed":"greeting");
         }
         else
         {
@@ -279,20 +307,22 @@ public sealed partial class MainPage
                 SettingsAIStep1Status.Text=AppText.L("未導入","Not installed");
                 SettingsAIStep2Status.Text=AppText.L("環境導入後に設定","Set up after runtime");
                 SettingsAIStep3Status.Text=AppText.L("待機中","Waiting");
-                SettingsAINextHint.Text=AppText.L("［AIの自動セットアップ］または［AI検索を設定］から実行環境を用意してください。","Run \"AI Auto-Setup\" or \"Configure AI Search\" to install the runtime.");
+                SettingsAINextHint.Text=AppText.L("［AIの自動セットアップ］または［AI検索の詳細設定］から実行環境を用意してください。","Run \"AI Auto-Setup\" or \"Open AI settings\" to install the runtime.");
             }
             else
             {
                 SettingsAIStep1Status.Text=AppText.L("✓ 導入済み","✓ Installed");
                 SettingsAIStep2Status.Text=AppText.L("未導入 / 要確認","Missing / needs setup");
                 SettingsAIStep3Status.Text=AppText.L("待機中","Waiting");
-                SettingsAINextHint.Text=AppText.L("［AI検索を設定］から検索モデルをダウンロードまたは指定してください。","Open \"Configure AI Search\" to download or select a search model.");
+                SettingsAINextHint.Text=AppText.L("［AI検索の詳細設定］から検索モデルをダウンロードまたは指定してください。","Open \"Open AI settings\" to download or select a search model.");
             }
             if(SettingsAIBuildButton is not null)SettingsAIBuildButton.Visibility=Visibility.Collapsed;
             if(SettingsAICancelButton is not null)SettingsAICancelButton.Visibility=Visibility.Collapsed;
+            if(SettingsAISkipViewButton is not null)SettingsAISkipViewButton.Visibility=Visibility.Collapsed;
+            if(SettingsAISkipRetryButton is not null)SettingsAISkipRetryButton.Visibility=Visibility.Collapsed;
             if(SettingsAIIndexButton is not null)
             {
-                SettingsAIIndexButton.Content=AppText.L("AI検索を設定","Configure AI");
+                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
                 SettingsAIIndexButton.Style=defaultButton;
             }
             if(SettingsAIStatusArt is not null)
@@ -383,17 +413,18 @@ public sealed partial class MainPage
     {
         if(lastAiCovTarget is int t&&lastAiCovFresh is int f)
         {
-            if(t>f&&f==0)
+            var remaining=Math.Max(0,t-Math.Clamp(f,0,Math.Max(0,t))-Math.Clamp(lastAiCovSkipped,0,Math.Max(0,t-Math.Clamp(f,0,Math.Max(0,t)))));
+            if(remaining>0&&f==0&&lastAiCovSkipped==0)
             {
-                button.Content=AppText.L($"✨ AI検索データを作成 ({t:N0}件)",$"✨ Build AI index ({t:N0})");
+                button.Content=AppText.L($"✨ AI検索データを作成 ({remaining:N0}件)",$"✨ Build AI index ({remaining:N0})");
                 ToolTipService.SetToolTip(button,null);
                 return;
             }
-            if(t>f&&f>0)
+            if(remaining>0)
             {
                 button.Content=lastAiBookPagesRemaining>0
-                    ? AppText.L($"✨ 未作成分を追加作成 (残り {t-f:N0}件・内部ページ {lastAiBookPagesRemaining:N0}冊)",$"✨ Build remaining ({t-f:N0} left · {lastAiBookPagesRemaining:N0} books)")
-                    : AppText.L($"✨ 未作成分を追加作成 (残り {t-f:N0}件)",$"✨ Build remaining AI index ({t-f:N0} left)");
+                    ? AppText.L($"✨ 未作成分を追加作成 (残り {remaining:N0}件・内部ページ {lastAiBookPagesRemaining:N0}冊)",$"✨ Build remaining ({remaining:N0} left · {lastAiBookPagesRemaining:N0} books)")
+                    : AppText.L($"✨ 未作成分を追加作成 (残り {remaining:N0}件)",$"✨ Build remaining AI index ({remaining:N0} left)");
                 ToolTipService.SetToolTip(button,AppText.L($"作成済みの {f:N0} 件は自動でスキップし、未作成分だけを作成します。",$"Already indexed items ({f:N0}) are skipped automatically; only remaining items are built."));
                 return;
             }
@@ -430,13 +461,17 @@ public sealed partial class MainPage
         var reused=statusData["reused"]?.GetValue<int>()??0;
         var skipped=statusData["skipped"]?.GetValue<int>()??0;
         var errorText=AppText.TranslateBackend(statusData["error"]?.GetValue<string>()??"");
-        FolderAIStatusText.Text=AISearchStatus.FolderSummary(available,state,processed,total,lastAiScopeInvalid,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText);
+        FolderAIStatusText.Text=AISearchStatus.FolderSummary(available,state,processed,total,lastAiScopeInvalid,lastAiCovTarget,lastAiCovFresh,lastAiUnscopedPresentTotal,reused,indexed,lastAiBookPagesRemaining,lastAiBookTargetTotal,skipped,errorText,lastAiCovSkipped,lastAiBookPagesSkipped);
+        var folderSkippedCount=lastAiCovSkipped>0?lastAiCovSkipped:(state=="complete"?skipped:0);
+        var folderRemainingItems=lastAiCovTarget is int ct&&lastAiCovFresh is int cf
+            ? Math.Max(0,ct-Math.Clamp(cf,0,Math.Max(0,ct))-Math.Clamp(lastAiCovSkipped,0,Math.Max(0,ct-Math.Clamp(cf,0,Math.Max(0,ct)))))
+            : -1;
         var detail=lastAiScopeInvalid
             ? (string.IsNullOrWhiteSpace(lastAiScopeInvalidHint)?AppText.L("［⚙ 設定 → AI］で対象範囲を選び直して保存してください。","Open \"⚙ Settings → AI\" to re-save your search scope."):lastAiScopeInvalidHint)
             : state=="failed"&&!string.IsNullOrWhiteSpace(errorText)
             ? errorText
-            : state=="complete"&&skipped>0&&lastAiCovTarget is int covT&&lastAiCovFresh is int covF&&covT>covF
-            ? AppText.L($"前回 {skipped:N0} 件が画像上限超過または読込不可のためスキップされました。","Last run skipped "+$"{skipped:N0} item(s) due to size limits or read errors.")
+            : folderSkippedCount>0||lastAiBookPagesSkipped>0
+            ? AppText.L($"スキップ {folderSkippedCount:N0} 件は［⚙ 設定 → AI検索］の「スキップされた作品・理由」で原因を確認・再試行できます。",$"{folderSkippedCount:N0} skipped item(s) can be checked and retried in Settings → AI Search.")
             : "";
         FolderAIStatusDetail.Text=detail;
         FolderAIStatusDetail.Visibility=string.IsNullOrWhiteSpace(detail)?Visibility.Collapsed:Visibility.Visible;
@@ -459,7 +494,7 @@ public sealed partial class MainPage
             FolderAIBuildButton.IsEnabled=false;
             FolderAIBuildButton.Visibility=Visibility.Visible;
         }
-        else if(available&&!lastAiScopeInvalid&&(lastAiCovTarget is int target&&lastAiCovFresh is int fresh?(target>fresh||lastAiBookPagesRemaining>0):(state is "cancelled" or "interrupted" or "failed" or "partial" or "idle")))
+        else if(available&&!lastAiScopeInvalid&&(folderRemainingItems>=0?(folderRemainingItems>0||lastAiBookPagesRemaining>0):(state is "cancelled" or "interrupted" or "failed" or "partial" or "idle")))
         {
             ConfigureAIBuildButton(FolderAIBuildButton,state);
             FolderAIBuildButton.Style=ThemeStyle("AccentButtonStyle");
@@ -617,7 +652,15 @@ public sealed partial class MainPage
         UpdateSearchMethod();
         UpdateLibraryHeading();
         UpdateSelectionSummaryDetails();
-        if(settingsHubOpen)MainViewTitle.Text=AppText.L("設定","Settings");
+        if(settingsHubOpen)
+        {
+            MainViewTitle.Text=AppText.L("設定","Settings");
+            if(SettingsAIIndexButton is not null)
+                SettingsAIIndexButton.Content=currentSettingsCategory=="ai"?AppText.L("詳細項目へ移動","Jump to AI details"):AppText.L("AI検索の詳細設定","Open AI settings");
+            if(currentSettingsCategory=="ai")_ = ActivateInlineAISettingsAsync();
+            else if(inlineAiBuilt)DisposeInlineAISettings();
+            if(currentSettingsCategory is "all" or "maintenance")_ = LoadLogViewerAsync();
+        }
         if(folderHubOpen)
         {
             RenderFolderHub();
@@ -666,14 +709,40 @@ public sealed partial class MainPage
         }
     }
 
-    private void SettingsCategory_Click(object sender,RoutedEventArgs e)
+    private async void SettingsCategory_Click(object sender,RoutedEventArgs e)
     {
-        if(sender is Button {Tag:string cat})SetSettingsCategory(cat);
+        if(sender is Button {Tag:string cat})
+        {
+            if(cat!="ai"&&currentSettingsCategory=="ai"&&!await ConfirmDiscardInlineAISettingsAsync())return;
+            SetSettingsCategory(cat);
+        }
+    }
+
+    private async Task<bool> ConfirmDiscardInlineAISettingsAsync()
+    {
+        if(!HasUnsavedInlineAISettingsChanges()||dialogOpen||disposed)return true;
+        dialogOpen=true;
+        try
+        {
+            var dlg=new ContentDialog
+            {
+                XamlRoot=XamlRoot,RequestedTheme=ActualTheme,
+                Title=AppText.L("未保存の変更があります","Unsaved AI settings"),
+                Content=new TextBlock{Text=AppText.L("「モデル」「メモリと速度」または「対象範囲」に未保存の変更があります。破棄して移動しますか？","You have unsaved changes in AI model, speed/memory, or search scope. Discard changes and leave?"),TextWrapping=TextWrapping.Wrap},
+                PrimaryButtonText=AppText.L("破棄して移動","Discard & leave"),
+                CloseButtonText=AppText.L("このまま編集","Keep editing"),
+                DefaultButton=ContentDialogButton.Close
+            };
+            return await dlg.ShowAsync()==ContentDialogResult.Primary;
+        }
+        finally{dialogOpen=false;}
     }
 
     private async void CloseSettings_Click(object sender,RoutedEventArgs e)
     {
-        if(!ready||disposed||dialogOpen||saving||!await transitions.WaitAsync(0))return;
+        if(!ready||disposed||dialogOpen||saving)return;
+        if(!await ConfirmDiscardInlineAISettingsAsync())return;
+        if(!await transitions.WaitAsync(0))return;
         var needLoad=false;
         var reuseSession=false;
         try
@@ -700,6 +769,8 @@ public sealed partial class MainPage
 
     private async void SettingsAIBuild_Click(object sender,RoutedEventArgs e)=>await StartScopedAIIndexAsync();
     private async void SettingsAICancel_Click(object sender,RoutedEventArgs e)=>await CancelActiveAIIndexAsync();
+    private void SettingsAISkipView_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","skipped");
+    private async void SettingsAISkipRetry_Click(object sender,RoutedEventArgs e)=>await RetrySkippedItemsAsync();
     private async void FolderAIBuild_Click(object sender,RoutedEventArgs e)
     {
         if(lastAiStatusData?["state"]?.GetValue<string>()=="running")await CancelActiveAIIndexAsync();
@@ -708,15 +779,154 @@ public sealed partial class MainPage
     private async void FolderAISettings_Click(object sender,RoutedEventArgs e)=>await OpenSettingsAsync("ai");
 
     private async void SettingsGettingStarted_Click(object sender,RoutedEventArgs e)=>await OpenGettingStartedGuideAsync(fromSettings:true);
-    private async void SettingsAIIndex_Click(object sender,RoutedEventArgs e)
+    private void SettingsAIIndex_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","details");
+    private void SettingsAIMediaPrep_Click(object sender,RoutedEventArgs e)=>SetSettingsCategory("ai","media");
+    private async Task LoadLogViewerAsync(string? preferFile=null)
     {
-        await OpenAISettingsAsync();
-        if(!disposed&&settingsHubOpen)await LoadSettingsStatusAsync();
+        if(disposed||SettingsLogFileCombo is null||SettingsMaxLogSizeCombo is null||SettingsLogUsageText is null||SettingsLogStatusText is null||SettingsLogContentBox is null)return;
+        try
+        {
+            var data=await api.GetAsync("api/library/logs");
+            if(disposed)return;
+            UpdateLogOverviewUi(data);
+            var targetId=preferFile;
+            if(string.IsNullOrEmpty(targetId))targetId=selectedLogFileId;
+            if(!SettingsLogFileCombo.Items.OfType<ComboBoxItem>().Any(x=>x.Tag as string==targetId))
+                targetId=SettingsLogFileCombo.Items.OfType<ComboBoxItem>().FirstOrDefault()?.Tag as string??"";
+            logViewerPopulating=true;
+            try
+            {
+                SettingsLogFileCombo.SelectedItem=SettingsLogFileCombo.Items.OfType<ComboBoxItem>().FirstOrDefault(x=>x.Tag as string==targetId)??SettingsLogFileCombo.Items.FirstOrDefault();
+            }
+            finally{logViewerPopulating=false;}
+            var activeId=(SettingsLogFileCombo.SelectedItem as ComboBoxItem)?.Tag as string??"";
+            if(!string.IsNullOrEmpty(activeId))await ReadLogFileAsync(activeId);
+            else {SettingsLogContentBox.Text="";SettingsLogStatusText.Text=AppText.L("表示できるログファイルはまだありません。","No log files available yet.");}
+        }
+        catch(Exception ex)
+        {
+            if(SettingsLogStatusText is not null)SettingsLogStatusText.Text=AppText.L("ログ一覧を取得できません: ","Could not load log list: ")+AppText.TranslateBackend(ex.Message);
+        }
     }
-    private async void SettingsAIMediaPrep_Click(object sender,RoutedEventArgs e)
+    private void UpdateLogOverviewUi(JsonNode data)
     {
-        await OpenAISettingsAsync(initialSection:"media");
-        if(!disposed&&settingsHubOpen)await LoadSettingsStatusAsync();
+        if(SettingsMaxLogSizeCombo is null||SettingsLogUsageText is null||SettingsLogFileCombo is null)return;
+        var maxMb=data["max_log_mb"]?.GetValue<int>()??ViewerOptions.Value.MaxLogMb;
+        var totalBytes=data["total_bytes"]?.GetValue<long>()??0;
+        SettingsLogUsageText.Text=AppText.L($"現在のログ合計: {FormatLogBytes(totalBytes)} / 上限 {maxMb} MB（上限を超えると古いセッションから自動削除されます）",$"Current log total: {FormatLogBytes(totalBytes)} / limit {maxMb} MB (older sessions are pruned automatically)");
+        logViewerPopulating=true;
+        try
+        {
+            var match=SettingsMaxLogSizeCombo.Items.OfType<ComboBoxItem>().FirstOrDefault(x=>int.TryParse(x.Tag?.ToString(),out var v)&&v==maxMb);
+            if(match is null)
+            {
+                match=new ComboBoxItem{Content=$"{maxMb} MB",Tag=maxMb.ToString()};
+                SettingsMaxLogSizeCombo.Items.Add(match);
+            }
+            SettingsMaxLogSizeCombo.SelectedItem=match;
+            var prevTag=(SettingsLogFileCombo.SelectedItem as ComboBoxItem)?.Tag as string??selectedLogFileId;
+            SettingsLogFileCombo.Items.Clear();
+            if(data["files"] is JsonArray arr)
+            {
+                foreach(var node in arr)
+                {
+                    if(node is not JsonObject f)continue;
+                    var id=f["id"]?.GetValue<string>()??"";
+                    var sz=f["size_bytes"]?.GetValue<long>()??0;
+                    var mtime=f["modified_at"]?.GetValue<string>()??"";
+                    var active=f["active"]?.GetValue<bool>()==true;
+                    var label=$"{id}  ({FormatLogBytes(sz)} · {mtime}"+(active?AppText.L(" · 今回実行中"," · current"):")")+ (active?")":"");
+                    SettingsLogFileCombo.Items.Add(new ComboBoxItem{Content=label,Tag=id});
+                }
+            }
+            if(!string.IsNullOrEmpty(prevTag))
+                SettingsLogFileCombo.SelectedItem=SettingsLogFileCombo.Items.OfType<ComboBoxItem>().FirstOrDefault(x=>x.Tag as string==prevTag);
+        }
+        finally{logViewerPopulating=false;}
+    }
+    private static string FormatLogBytes(long bytes)=>bytes<1024?$"{bytes} B":bytes<1024*1024?$"{bytes/1024.0:F1} KB":$"{bytes/(1024.0*1024.0):F2} MB";
+    private async Task ReadLogFileAsync(string fileId)
+    {
+        if(disposed||SettingsLogContentBox is null||SettingsLogStatusText is null||string.IsNullOrEmpty(fileId))return;
+        selectedLogFileId=fileId;
+        try
+        {
+            var data=await api.GetAsync($"api/library/logs/read?file={Uri.EscapeDataString(fileId)}&max_bytes=131072");
+            if(disposed)return;
+            var sz=data["size_bytes"]?.GetValue<long>()??0;
+            var trunc=data["truncated"]?.GetValue<bool>()==true;
+            var content=data["content"]?.GetValue<string>()??"";
+            SettingsLogContentBox.Text=string.IsNullOrEmpty(content)?AppText.L("（このログはまだ空です）","(This log file is currently empty)"):content;
+            SettingsLogStatusText.Text=trunc
+                ? AppText.L($"{fileId} の最新部分を表示中（全体 {FormatLogBytes(sz)}）",$"Showing latest tail of {fileId} (total {FormatLogBytes(sz)})")
+                : AppText.L($"{fileId} を表示中（{FormatLogBytes(sz)}）",$"Viewing {fileId} ({FormatLogBytes(sz)})");
+        }
+        catch(Exception ex){SettingsLogStatusText.Text=AppText.L("ログを読み込めません: ","Could not read log: ")+AppText.TranslateBackend(ex.Message);}
+    }
+    private async void SettingsMaxLogSize_Changed(object sender,SelectionChangedEventArgs e)
+    {
+        if(!ready||logViewerPopulating||disposed||!settingsHubOpen)return;
+        if(SettingsMaxLogSizeCombo?.SelectedItem is not ComboBoxItem item||!int.TryParse(item.Tag?.ToString(),out var maxMb))return;
+        try
+        {
+            ViewerOptions.SaveMaxLogMb(maxMb);
+            var res=await api.PostAsync("api/library/logs/config",new JsonObject{["max_log_mb"]=maxMb});
+            UpdateLogOverviewUi(res);
+            var pruned=res["pruned_files"]?.GetValue<int>()??0;
+            if(SettingsLogStatusText is not null)
+                SettingsLogStatusText.Text=pruned>0
+                    ? AppText.L($"✓ ログ上限を {maxMb} MB に設定し、古いログ {pruned} 件を整理しました。",$"✓ Set log limit to {maxMb} MB and pruned {pruned} old file(s).")
+                    : AppText.L($"✓ ログ上限を {maxMb} MB に保存しました。",$"✓ Saved log limit ({maxMb} MB).");
+            var activeId=(SettingsLogFileCombo?.SelectedItem as ComboBoxItem)?.Tag as string??"";
+            if(!string.IsNullOrEmpty(activeId))await ReadLogFileAsync(activeId);
+        }
+        catch(Exception ex){if(SettingsLogStatusText is not null)SettingsLogStatusText.Text=AppText.L("ログ設定を保存できません: ","Failed to save log limit: ")+AppText.TranslateBackend(ex.Message);}
+    }
+    private async void SettingsPruneLogs_Click(object sender,RoutedEventArgs e)
+    {
+        if(disposed)return;
+        try
+        {
+            var res=await api.PostAsync("api/library/logs/prune",new JsonObject{["clear_old"]=true});
+            UpdateLogOverviewUi(res);
+            var pruned=res["pruned_files"]?.GetValue<int>()??0;
+            if(SettingsLogStatusText is not null)
+                SettingsLogStatusText.Text=AppText.L($"✓ 古いログを整理しました（削除 {pruned} 件）。",$"✓ Cleaned up old logs ({pruned} removed).");
+            var activeId=(SettingsLogFileCombo?.SelectedItem as ComboBoxItem)?.Tag as string??SettingsLogFileCombo?.Items.OfType<ComboBoxItem>().FirstOrDefault()?.Tag as string??"";
+            if(!string.IsNullOrEmpty(activeId))await ReadLogFileAsync(activeId);
+        }
+        catch(Exception ex){if(SettingsLogStatusText is not null)SettingsLogStatusText.Text=AppText.L("ログを整理できません: ","Could not clean up logs: ")+AppText.TranslateBackend(ex.Message);}
+    }
+    private async void SettingsLogFile_Changed(object sender,SelectionChangedEventArgs e)
+    {
+        if(logViewerPopulating||disposed||!settingsHubOpen)return;
+        if(SettingsLogFileCombo?.SelectedItem is ComboBoxItem {Tag:string id}&&!string.IsNullOrEmpty(id))await ReadLogFileAsync(id);
+    }
+    private async void SettingsReloadLog_Click(object sender,RoutedEventArgs e)
+    {
+        var activeId=(SettingsLogFileCombo?.SelectedItem as ComboBoxItem)?.Tag as string;
+        await LoadLogViewerAsync(activeId);
+    }
+    private void SettingsCopyLog_Click(object sender,RoutedEventArgs e)
+    {
+        if(SettingsLogContentBox is null||string.IsNullOrEmpty(SettingsLogContentBox.Text))return;
+        var pkg=new Windows.ApplicationModel.DataTransfer.DataPackage();
+        pkg.SetText(DiagnosticsReport.RedactText(SettingsLogContentBox.Text));
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+        if(SettingsLogStatusText is not null)SettingsLogStatusText.Text=AppText.L("✓ 表示中のログをクリップボードにコピーしました（ユーザー名・トークン等はマスク済み）","✓ Copied visible log to clipboard (user paths and tokens redacted)");
+    }
+    private void SettingsOpenLogFolder_Click(object sender,RoutedEventArgs e)
+    {
+        try
+        {
+            var dir=AppLog.DirectoryForSession();
+            if(!string.IsNullOrEmpty(dir))
+            {
+                System.IO.Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo{FileName=dir,UseShellExecute=true});
+            }
+        }
+        catch(Exception ex){if(SettingsLogStatusText is not null)SettingsLogStatusText.Text=AppText.L("ログフォルダを開けません: ","Could not open log folder: ")+ex.Message;}
     }
     private async void SettingsAIDownloadTagger_Click(object sender,RoutedEventArgs e)
     {

@@ -23,7 +23,7 @@ public sealed partial class MainPage
                 else if(destination=="download-tagger")await OpenAIDownloadDialogAsync(preferRole:"tagger");
                 else if(destination=="automatic")await OpenAIAutoEnvironmentDialogAsync();
                 else if(destination=="existing")await OpenAIEnvironmentDialogAsync();
-                else if(destination=="index")await OpenAISettingsAsync();
+                else if(destination=="index"){await OpenSettingsAsync("ai","details");return;}
                 else if(destination=="diagnostics")await OpenDiagnosticsDialogAsync();
                 else
                 {

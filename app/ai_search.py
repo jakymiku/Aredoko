@@ -2,7 +2,9 @@
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, closing
+from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 import operator
@@ -13,9 +15,11 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 import native_accel
-from ai_process import AIUnavailable, prepare_rgb_image
+from ai_process import AIUnavailable, MAX_AI_IMAGE_PIXELS, prepare_rgb_image
 from ai_profiles import DEFAULT_PROFILE
+from log_manager import append_ai_index_log
 from runtime_paths import runtime_verification_status
 from ai_vectors import normalized
 from ai_ranking import POLICIES,fuse_modalities
@@ -54,6 +58,53 @@ def revision(row):
     fields=[row['root_id'],row['relative_path'],row['size_bytes'],row['mtime_ns'],row['title'],row['tags']]
     return hashlib.sha256(json.dumps(fields,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
+
+def _utc_now_iso():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def classify_skip_reason(exc_or_msg, row_kind=''):
+    if isinstance(exc_or_msg, PreviewBusyError):
+        return 'busy_timeout', '読込待ちがタイムアウトしました（再試行で解消する場合があります）'
+    if isinstance(exc_or_msg, (FileNotFoundError, PermissionError)):
+        return 'file_unavailable', '元ファイルが見つからないかアクセスできません'
+    msg = str(exc_or_msg or '')
+    if 'Image exceeds preview limit' in msg or 'Archive image exceeds preview limits' in msg or 'pixel' in msg or '64MP' in msg:
+        return 'image_too_large', '画像ファイルサイズ（8MB）または画素数上限（64MP）を超えています'
+    if 'Video exceeds input limit' in msg:
+        return 'video_too_large', '動画ファイルが解析上限サイズを超えています'
+    if 'Archive has no supported image' in msg or 'empty_pages' in msg:
+        return 'archive_no_images', 'アーカイブ内に対象の画像ページがありません'
+    if ('ZIP64' in msg or 'Archive exceeds preview limit' in msg or 'Invalid archive' in msg
+            or 'Invalid or unsupported archive' in msg or 'Archive directory' in msg or 'Reader requires a CBZ' in msg):
+        return 'archive_unsupported', '未対応・破損・暗号化または上限超過のアーカイブ（ZIP64/512MB超等）です'
+    if 'Location unavailable' in msg or 'Location excluded' in msg or 'Linked locations' in msg or 'Page source unavailable' in msg:
+        return 'file_unavailable', '元ファイルが見つからないかアクセスできません'
+    return 'decode_failed', '画像・動画のデコードに失敗しました（破損または非対応形式）'
+
+
+def _classify_prepare_failure(src):
+    if src is None:
+        return 'decode_failed', '画像データを読み込めませんでした'
+    if len(src) > 8 * 1024 * 1024:
+        return 'image_too_large', '画像ファイルサイズ（8MB）を超えています'
+    try:
+        from PIL import Image
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+            prev_max = Image.MAX_IMAGE_PIXELS
+            try:
+                Image.MAX_IMAGE_PIXELS = None
+                with Image.open(io.BytesIO(src)) as im:
+                    if im.width * im.height > MAX_AI_IMAGE_PIXELS:
+                        return 'image_too_large', f'画像の画素数（{im.width}x{im.height}）が上限（64MP）を超えています'
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max
+    except Exception:
+        pass
+    return 'decode_failed', '画像のデコードに失敗しました（破損または非対応形式）'
+
+
 CURRENT_VECTOR_STORE_USER_VERSION = 1
 
 class VectorStore:
@@ -86,6 +137,14 @@ class VectorStore:
                     PRIMARY KEY(item_id,at_ms));
                 CREATE TABLE IF NOT EXISTS ai_source_contracts(item_id INTEGER PRIMARY KEY,
                     revision TEXT NOT NULL, contract TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS ai_skipped_items(
+                    item_id INTEGER NOT NULL,
+                    scope_kind TEXT NOT NULL,
+                    revision TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    skipped_at TEXT NOT NULL,
+                    PRIMARY KEY(item_id,scope_kind));
                 CREATE TABLE IF NOT EXISTS ai_state(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
             ''')
             db.executescript(PAGE_VECTOR_SCHEMA)
@@ -181,15 +240,61 @@ class VectorStore:
         vector_rows=[(item_id,rev,mode,data) for item_id,rev,packed,_,_ in prepared for mode,data in packed.items()]
         frame_rows=[row for _,_,_,frames,_ in prepared for row in frames]
         contract_rows=[(item_id,rev,contract) for item_id,rev,_,_,contract in prepared if contract is not None]
+        clear_skip_ids=[item_id for item_id,_,_,_,contract in prepared if contract is not None]
         with self.connect() as db:
             db.execute('DELETE FROM ai_vectors WHERE item_id IN ('+marks+')',ids)
             db.execute('DELETE FROM ai_video_frames WHERE item_id IN ('+marks+')',ids)
             db.execute('DELETE FROM ai_source_contracts WHERE item_id IN ('+marks+')',ids)
+            if clear_skip_ids:
+                c_marks=','.join('?' for _ in clear_skip_ids)
+                db.execute("DELETE FROM ai_skipped_items WHERE scope_kind='item' AND item_id IN ("+c_marks+')',clear_skip_ids)
             db.executemany('INSERT INTO ai_vectors VALUES(?,?,?,?)',vector_rows)
             if frame_rows:
                 db.executemany('INSERT INTO ai_video_frames VALUES(?,?,?,?)',frame_rows)
             if contract_rows:
                 db.executemany('INSERT INTO ai_source_contracts VALUES(?,?,?)',contract_rows)
+    def record_skips(self,records):
+        if not records:return
+        with self.connect() as db:
+            for offset in range(0,len(records),ROW_BATCH_SIZE):
+                batch=records[offset:offset+ROW_BATCH_SIZE]
+                db.executemany(
+                    'INSERT OR REPLACE INTO ai_skipped_items(item_id,scope_kind,revision,reason_code,detail,skipped_at) VALUES(?,?,?,?,?,?)',
+                    batch)
+    def clear_skips(self,item_ids=None,*,scope_kind=None,reason_code=None):
+        clauses=[];params=[]
+        if scope_kind is not None:
+            clauses.append('scope_kind=?');params.append(scope_kind)
+        if reason_code:
+            clauses.append('reason_code=?');params.append(reason_code)
+        total_deleted=0
+        with self.connect() as db:
+            if item_ids is None:
+                where=(' WHERE '+' AND '.join(clauses)) if clauses else ''
+                cur=db.execute('DELETE FROM ai_skipped_items'+where,params)
+                return cur.rowcount or 0
+            if not item_ids:return 0
+            for offset in range(0,len(item_ids),ROW_BATCH_SIZE):
+                batch=item_ids[offset:offset+ROW_BATCH_SIZE]
+                all_clauses=[*clauses,'item_id IN ('+','.join('?' for _ in batch)+')']
+                cur=db.execute('DELETE FROM ai_skipped_items WHERE '+' AND '.join(all_clauses),[*params,*batch])
+                total_deleted+=cur.rowcount or 0
+        return total_deleted
+    def skipped_ids_for_rows(self,rows,scope_kind='item'):
+        if not rows:return set()
+        expected={row['id']:revision(row) for row in rows}
+        ids=list(expected)
+        out=set()
+        with self.connect() as db:
+            for offset in range(0,len(ids),ROW_BATCH_SIZE):
+                batch=ids[offset:offset+ROW_BATCH_SIZE]
+                rows_db=db.execute(
+                    "SELECT item_id,revision,reason_code FROM ai_skipped_items WHERE scope_kind=? AND item_id IN ("
+                    +','.join('?' for _ in batch)+')',[scope_kind,*batch]).fetchall()
+                for iid,rev,rc in rows_db:
+                    if expected.get(iid)==rev and rc!='busy_timeout':
+                        out.add(iid)
+        return out
     def cover(self,row):
         """Current-profile, current-revision origin; never infer or read media."""
         return self._vector(row,'cover')
@@ -388,6 +493,20 @@ class AISearch:
         self._idle_stop=threading.Event()
         self._idle_wake=threading.Event()
         self._idle_thread=None
+        self.logs_dir=None
+        self.data_dir=None
+
+    def _log_skip(self,row,scope_kind,reason_code,detail):
+        if not self.logs_dir:
+            return
+        try:
+            append_ai_index_log(
+                self.logs_dir,
+                f"[{scope_kind}] reason={reason_code} id={row.get('id')} kind={row.get('kind','')} title={row.get('title','')!r} path={row.get('relative_path','')!r} detail={detail}",
+                data_dir=self.data_dir,
+            )
+        except Exception:
+            pass
 
     def configure(self,idle_release_seconds=0,index_pause_ms=0,index_mode=None):
         """Runtime resource policy, independent of vector-space identity."""
@@ -625,11 +744,12 @@ class AISearch:
         from production import _exclude_matcher
         excludes_cache={}
         want_all_pages=bool(scope and scope.get('book_pages')=='all_pages' and 'cover' in self.profile.modalities)
-        total=targeted=fresh=0;batch=[]
-        book_target=book_pages_ready=0;book_batch=[]
+        total=targeted=fresh=skipped_total=0;batch=[]
+        book_target=book_pages_ready=book_pages_skipped=0;book_batch=[]
         with self.catalog.connect() as cat_db, self.store.connect() as vec_db:
             upper=cat_db.execute('SELECT COALESCE(MAX(id),0) FROM items').fetchone()[0]
             has_vectors=indexing_active or vec_db.execute("SELECT 1 FROM ai_vectors WHERE modality='text' LIMIT 1").fetchone() is not None
+            has_skips=vec_db.execute('SELECT 1 FROM ai_skipped_items LIMIT 1').fetchone() is not None
             has_pending=bool(
                 cat_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tag_proposal_batches'").fetchone()
                 and cat_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tag_proposals'").fetchone()
@@ -638,47 +758,73 @@ class AISearch:
             has_page_heads=bool(want_all_pages and cat_db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_heads'").fetchone())
             has_page_vectors=bool(want_all_pages and (indexing_active or vec_db.execute('SELECT 1 FROM ai_page_vectors LIMIT 1').fetchone()))
             def flush(rows_batch):
-                nonlocal fresh
+                nonlocal fresh, skipped_total
                 if not rows_batch:return
                 eligible={r['id']:(revision(r),source_contract(r,self.profile)) for r in rows_batch}
-                records=vec_db.execute(
-                    "SELECT v.item_id,v.revision,c.revision,c.contract FROM ai_vectors v "
-                    "LEFT JOIN ai_source_contracts c ON c.item_id=v.item_id WHERE v.modality='text' AND v.item_id IN ("
-                    +','.join('?' for _ in eligible)+')',list(eligible)).fetchall()
-                regular={item_id for item_id,rev,source_rev,contract in records
-                         if eligible[item_id][0]==rev and (eligible[item_id][1] is None or
-                            (source_rev==rev and contract==eligible[item_id][1]))}
-                if has_pending and regular:
-                    pending=self.pending_tags.snapshots([r['id'] for r in rows_batch])
-                    fresh+=len((regular-set(pending)) | (regular & self.pending_tags.ready_ids(pending)))
-                else:
-                    fresh+=len(regular)
-                if want_all_pages and has_page_heads and has_page_vectors and regular:
-                    fresh_books=[r['id'] for r in rows_batch if r['id'] in regular and r['kind'] in ('book','archive')]
-                    if fresh_books:
-                        flush_books(fresh_books)
+                regular=set()
+                if has_vectors:
+                    records=vec_db.execute(
+                        "SELECT v.item_id,v.revision,c.revision,c.contract FROM ai_vectors v "
+                        "LEFT JOIN ai_source_contracts c ON c.item_id=v.item_id WHERE v.modality='text' AND v.item_id IN ("
+                        +','.join('?' for _ in eligible)+')',list(eligible)).fetchall()
+                    regular={item_id for item_id,rev,source_rev,contract in records
+                             if eligible[item_id][0]==rev and (eligible[item_id][1] is None or
+                                (source_rev==rev and contract==eligible[item_id][1]))}
+                    if has_pending and regular:
+                        pending=self.pending_tags.snapshots([r['id'] for r in rows_batch])
+                        ready_ids=(regular-set(pending)) | (regular & self.pending_tags.ready_ids(pending))
+                    else:
+                        ready_ids=regular
+                    fresh+=len(ready_ids)
+                unready_ids=[r['id'] for r in rows_batch if r['id'] not in regular]
+                if has_skips and unready_ids:
+                    skip_rows=vec_db.execute(
+                        "SELECT item_id,revision,reason_code FROM ai_skipped_items WHERE scope_kind='item' AND item_id IN ("
+                        +','.join('?' for _ in unready_ids)+')',unready_ids).fetchall()
+                    for item_id,rev,rc in skip_rows:
+                        if eligible[item_id][0]==rev and rc!='busy_timeout':
+                            skipped_total+=1
+                if want_all_pages:
+                    target_books=[r for r in rows_batch if r['kind'] in ('book','archive')]
+                    if target_books:
+                        flush_books(target_books)
                 rows_batch.clear()
-            def flush_books(book_ids):
-                nonlocal book_pages_ready
-                if not book_ids or not has_page_heads or not has_page_vectors:
-                    book_ids.clear();return
-                marks=','.join('?' for _ in book_ids)
-                head_rows=cat_db.execute(
-                    'SELECT h.item_id,s.source_revision,s.page_count FROM page_heads h '
-                    'JOIN page_snapshots s ON s.id=h.snapshot_id WHERE h.item_id IN ('+marks+')',
-                    book_ids).fetchall()
-                expected_books={r[0]:(r[1],r[2]) for r in head_rows}
-                if expected_books:
-                    v_marks=','.join('?' for _ in expected_books)
-                    vec_rows=vec_db.execute(
-                        'SELECT item_id,source_revision,COUNT(*) FROM ai_page_vectors '
-                        'WHERE contract=? AND item_id IN ('+v_marks+') GROUP BY item_id,source_revision',
-                        [PAGE_CONTRACT,*expected_books]).fetchall()
-                    for item_id,rev,cnt in vec_rows:
-                        exp=expected_books.get(item_id)
-                        if exp is not None and exp[0]==rev and cnt>=exp[1]:
-                            book_pages_ready+=1
-                book_ids.clear()
+            def flush_books(book_rows):
+                nonlocal book_pages_ready, book_pages_skipped
+                if not book_rows:
+                    return
+                book_ids=[r['id'] for r in book_rows]
+                rev_map={r['id']:revision(r) for r in book_rows}
+                ready_books=set()
+                if has_page_heads and has_page_vectors:
+                    marks=','.join('?' for _ in book_ids)
+                    head_rows=cat_db.execute(
+                        'SELECT h.item_id,s.source_revision,s.page_count FROM page_heads h '
+                        'JOIN page_snapshots s ON s.id=h.snapshot_id WHERE h.item_id IN ('+marks+')',
+                        book_ids).fetchall()
+                    expected_books={r[0]:(r[1],r[2]) for r in head_rows}
+                    if expected_books:
+                        v_marks=','.join('?' for _ in expected_books)
+                        vec_rows=vec_db.execute(
+                            'SELECT item_id,source_revision,COUNT(*) FROM ai_page_vectors '
+                            'WHERE contract=? AND item_id IN ('+v_marks+') GROUP BY item_id,source_revision',
+                            [PAGE_CONTRACT,*expected_books]).fetchall()
+                        for item_id,rev,cnt in vec_rows:
+                            exp=expected_books.get(item_id)
+                            if exp is not None and exp[0]==rev and cnt>=exp[1]:
+                                ready_books.add(item_id)
+                        book_pages_ready+=len(ready_books)
+                if has_skips:
+                    unready_book_ids=[iid for iid in book_ids if iid not in ready_books]
+                    if unready_book_ids:
+                        b_marks=','.join('?' for _ in unready_book_ids)
+                        bskip_rows=vec_db.execute(
+                            "SELECT item_id,revision,reason_code FROM ai_skipped_items WHERE scope_kind='book_pages' AND item_id IN ("
+                            +b_marks+')',unready_book_ids).fetchall()
+                        for item_id,rev,rc in bskip_rows:
+                            if rev_map.get(item_id)==rev and rc!='busy_timeout':
+                                book_pages_skipped+=1
+                book_rows.clear()
             last=0
             sql=('SELECT i.id,i.title,i.kind,i.tags,l.root_id,l.relative_path,l.size_bytes,l.mtime_ns,r.excludes_json'
                  +join+'WHERE '+where_sql+' AND i.id>? AND i.id<=? ORDER BY i.id LIMIT ?')
@@ -697,7 +843,7 @@ class AISearch:
                         targeted+=1
                         if want_all_pages and row['kind'] in ('book','archive'):
                             book_target+=1
-                        if has_vectors:
+                        if has_vectors or has_skips or want_all_pages:
                             raw_tags=row['tags']
                             batch.append({
                                 'id':row['id'],'title':row['title'],'kind':row['kind'],
@@ -708,19 +854,67 @@ class AISearch:
                             if len(batch)==ROW_BATCH_SIZE:
                                 flush(batch)
             flush(batch)
-        book_pages_remaining=max(0,book_target-book_pages_ready)
+        remaining_total=max(0,targeted-fresh-skipped_total)
+        book_pages_remaining=max(0,book_target-book_pages_ready-book_pages_skipped)
         cov_status=('empty_scope' if targeted==0
-                    else ('unindexed' if fresh==0
-                          else ('partially_indexed' if fresh<targeted or book_pages_remaining>0
+                    else ('unindexed' if (fresh==0 and skipped_total==0)
+                          else ('partially_indexed' if (remaining_total>0 or book_pages_remaining>0)
                                 else 'ready')))
         return {'scope':scope,'candidate_total':total,'target_total':targeted,
-                'fresh_total':fresh,'remaining_total':targeted-fresh,
+                'fresh_total':fresh,'skipped_total':skipped_total,'remaining_total':remaining_total,
                 'coverage_limit':MAX_ITEMS,'index_limit':limit,'refresh_required_on_change':True,
                 'coverage_status':cov_status,
                 'book_pages':'all_pages' if want_all_pages else 'cover_only',
                 'book_target_total':book_target,
                 'book_pages_ready_total':book_pages_ready,
+                'book_pages_skipped_total':book_pages_skipped,
                 'book_pages_remaining_total':book_pages_remaining}
+
+    def skipped_report(self,*,reason='',limit=200,offset=0):
+        with self.guard:
+            if self._closed:raise AIUnavailable('AI is closing')
+        if type(reason) is not str or len(reason)>64:
+            raise ValueError('Invalid skip reason filter')
+        if type(limit) is not int or not 1<=limit<=500 or type(offset) is not int or offset<0:
+            raise ValueError('Invalid skipped paging')
+        with self.store.connect() as db:
+            stored=db.execute(
+                'SELECT item_id,scope_kind,revision,reason_code,detail,skipped_at '
+                'FROM ai_skipped_items ORDER BY skipped_at DESC, item_id DESC'
+            ).fetchall()
+        if not stored:
+            return {'total':0,'by_reason':{},'items':[]}
+        unique_ids=list(dict.fromkeys(r[0] for r in stored))
+        current={}
+        for pos in range(0,len(unique_ids),ROW_BATCH_SIZE):
+            current.update(self._current_rows(unique_ids[pos:pos+ROW_BATCH_SIZE]))
+        rev_cache={iid:revision(row) for iid,row in current.items()}
+        by_reason={}
+        matched=[]
+        for iid,scope_kind,rev,rc,detail,skipped_at in stored:
+            row=current.get(iid)
+            if row is None or rev_cache.get(iid)!=rev:
+                continue
+            by_reason[rc]=by_reason.get(rc,0)+1
+            if reason and rc!=reason:
+                continue
+            matched.append({
+                'item_id':iid,'title':row['title'],'relative_path':row['relative_path'],
+                'kind':row['kind'],'scope_kind':scope_kind,'reason_code':rc,
+                'detail':detail,'skipped_at':skipped_at,
+            })
+        return {'total':sum(by_reason.values()),'filtered_total':len(matched),
+                'by_reason':by_reason,'items':matched[offset:offset+limit]}
+
+    def clear_skipped(self,*,reason=''):
+        if type(reason) is not str or len(reason)>64:
+            raise ValueError('Invalid skip reason filter')
+        with self.guard:
+            if self._closed:raise AIUnavailable('AI is closing')
+            if self.worker and self.worker.is_alive():
+                raise AIBusy('AI索引を作成中です。')
+            cleared=self.store.clear_skips(reason_code=reason or None)
+        return {'cleared':cleared}
 
     def status(self):
         with self.guard: state=self.store.state()
@@ -812,7 +1006,26 @@ class AISearch:
                             save_progress()
                             continue
                         fresh_set=self.store.fresh_ids(present_rows)
-                        ready_rows=[r for r in present_rows if r['id'] in fresh_set and r['id'] not in pending and not (want_all_pages and r['kind'] in ('book','archive'))]
+                        known_item_skips=self.store.skipped_ids_for_rows(present_rows,'item') if not continuing else set()
+                        known_book_skips=self.store.skipped_ids_for_rows(present_rows,'book_pages') if (want_all_pages and not continuing) else set()
+                        ready_rows=[
+                            r for r in present_rows
+                            if r['id'] in fresh_set
+                            and r['id'] not in pending
+                            and not (want_all_pages and r['kind'] in ('book','archive') and r['id'] not in known_book_skips)
+                        ]
+                        book_skip_only_rows=[
+                            r for r in present_rows
+                            if r['id'] in fresh_set
+                            and r['id'] not in pending
+                            and want_all_pages and r['kind'] in ('book','archive') and r['id'] in known_book_skips
+                        ]
+                        item_skip_only_rows=[
+                            r for r in present_rows
+                            if r['id'] not in fresh_set
+                            and r['id'] in known_item_skips
+                            and (not want_all_pages or r['kind'] not in ('book','archive') or r['id'] in known_book_skips)
+                        ]
                         if ready_rows:
                             if continuing:
                                 with self.catalog._guard:
@@ -825,7 +1038,11 @@ class AISearch:
                                 state['indexed']+=len(ready_rows)
                                 state['reused']=state.get('reused',0)+len(ready_rows)
                             state['processed']+=len(ready_rows)
-                        ready_ids={r['id'] for r in ready_rows}
+                        skip_fast_rows=[*book_skip_only_rows,*item_skip_only_rows]
+                        if skip_fast_rows:
+                            state['skipped']+=len(skip_fast_rows)
+                            state['processed']+=len(skip_fast_rows)
+                        ready_ids={r['id'] for r in ready_rows} | {r['id'] for r in skip_fast_rows}
                         work_rows=[r for r in present_rows if r['id'] not in ready_ids]
                         if not work_rows:
                             save_progress()
@@ -835,7 +1052,7 @@ class AISearch:
 
                         def _read_and_prepare_cover(iid,loc_row,rc_snapshot):
                             if self.cancel.is_set():
-                                return None
+                                return None,None
                             for attempt in range(5):
                                 try:
                                     if use_fast_cover:
@@ -844,35 +1061,43 @@ class AISearch:
                                         src,_=self.previews.read_cover(iid)
                                     else:
                                         src,_=self.previews.read(iid)
-                                    return prepare_rgb_image(src) if (use_prepared_rgb and src is not None) else src
-                                except PreviewBusyError:
+                                    if use_prepared_rgb and src is not None:
+                                        prep=prepare_rgb_image(src)
+                                        if prep is None:
+                                            return None,_classify_prepare_failure(src)
+                                        return prep,None
+                                    if src is None:
+                                        return None,('decode_failed','画像データを読み込めませんでした')
+                                    return src,None
+                                except PreviewBusyError as ex:
                                     if attempt<4 and not self.cancel.is_set():
                                         time.sleep(0.01*(attempt+1))
                                         continue
-                                    return None
-                                except (PreviewUnavailable,OSError):
-                                    return None
+                                    return None,classify_skip_reason(ex)
+                                except (PreviewUnavailable,OSError) as ex:
+                                    return None,classify_skip_reason(ex)
 
                         def _read_and_prepare_video(vid):
                             if self.cancel.is_set():
-                                return []
+                                return [],None
                             try:
                                 extracted=self.previews.video_representative_frames(vid) if hasattr(self.previews,'video_representative_frames') else [(0,self.previews.read(vid)[0])]
-                            except (PreviewUnavailable,OSError):
-                                return []
+                            except (PreviewUnavailable,OSError) as ex:
+                                return [],classify_skip_reason(ex,'video')
                             if not use_prepared_rgb:
-                                return list(extracted)
+                                out_list=list(extracted)
+                                return (out_list,None) if out_list else ([],('decode_failed','動画の代表フレームを取得できませんでした'))
                             out_frames=[]
                             for at_ms,frame_png in extracted:
                                 prepared=prepare_rgb_image(frame_png)
                                 if prepared is not None:
                                     out_frames.append((at_ms,prepared))
-                            return out_frames
+                            return (out_frames,None) if out_frames else ([],('decode_failed','動画フレームのデコードに失敗しました'))
 
                         def _start_visual_prefetch(target_rows):
                             if 'cover' not in self.profile.modalities:
                                 return None
-                            unfresh=[r for r in target_rows if r['id'] not in fresh_set]
+                            unfresh=[r for r in target_rows if r['id'] not in fresh_set and r['id'] not in known_item_skips]
                             if not unfresh:
                                 return None
                             cover_rows=[r for r in unfresh if r['kind'] in ('image','book','archive')]
@@ -920,8 +1145,9 @@ class AISearch:
                             next_sub_rows=_slice_sub_batch(sub_offset) if sub_offset<len(work_rows) and not self.cancel.is_set() else []
                             sub_offset+=len(next_sub_rows)
                             next_prefetch=None
-                            unfresh_rows=[r for r in sub_rows if r['id'] not in fresh_set]
+                            unfresh_rows=[r for r in sub_rows if r['id'] not in fresh_set and r['id'] not in known_item_skips]
                             committed_ids=set();stale_ids=set();contract_skipped_ids=set()
+                            visual_skip_reasons={}
                             if unfresh_rows:
                                 rev_by_id={r['id']:revision(r) for r in unfresh_rows}
                                 saved_texts=self.store.texts(unfresh_rows)
@@ -938,23 +1164,32 @@ class AISearch:
                                 cover_vecs={};video_frames_by_id={}
                                 if cur_prefetch is not None:
                                     cover_rows,cover_futs,video_rows,video_futs=cur_prefetch
-                                    cover_items=[fut.result() for fut in cover_futs]
-                                    video_extracted=[fut.result() for fut in video_futs]
+                                    cover_results=[fut.result() for fut in cover_futs]
+                                    video_results=[fut.result() for fut in video_futs]
                                     if self.cancel.is_set():
                                         break
                                     # Overlap disk read + Pillow decode of next sub-batch with GPU image inference of current sub-batch.
                                     if next_sub_rows:
                                         next_prefetch=_start_visual_prefetch(next_sub_rows)
-                                    valid_covers=[(r['id'],data) for r,data in zip(cover_rows,cover_items) if data is not None]
+                                    valid_covers=[]
+                                    for r,(data,reason_info) in zip(cover_rows,cover_results):
+                                        if data is not None:
+                                            valid_covers.append((r['id'],data))
+                                        elif reason_info is not None:
+                                            visual_skip_reasons[r['id']]=reason_info
                                     if valid_covers:
                                         encoded_covers=self.encoder.encode_batch('image',[data for _,data in valid_covers],mode=mode)
                                         for (cid,_),vec in zip(valid_covers,encoded_covers):
                                             if vec is not None:
                                                 cover_vecs[cid]=vec
+                                            else:
+                                                visual_skip_reasons.setdefault(cid,('decode_failed','画像のAIエンコードに失敗しました'))
                                     if video_rows:
                                         frame_requests=[]
-                                        for vr,extracted in zip(video_rows,video_extracted):
+                                        for vr,(extracted,reason_info) in zip(video_rows,video_results):
                                             vid=vr['id']
+                                            if not extracted and reason_info is not None:
+                                                visual_skip_reasons[vid]=reason_info
                                             for at_ms,frame_item in extracted:
                                                 frame_requests.append((vid,at_ms,frame_item))
                                         if self.cancel.is_set():
@@ -970,6 +1205,9 @@ class AISearch:
                                                     video_frames_by_id.setdefault(vid,[]).append((at_ms,vec))
                                             for vid,vlist in video_frames_by_id.items():
                                                 if vlist:cover_vecs[vid]=vlist[0][1]
+                                            for vr in video_rows:
+                                                if vr['id'] not in cover_vecs:
+                                                    visual_skip_reasons.setdefault(vr['id'],('decode_failed','動画フレームのAIエンコードに失敗しました'))
                                 elif next_sub_rows and not self.cancel.is_set():
                                     next_prefetch=_start_visual_prefetch(next_sub_rows)
                                 if self.cancel.is_set():
@@ -980,7 +1218,7 @@ class AISearch:
                                         if self.cancel.is_set():raise InterruptedError()
                                         self.continuation.check(state,[r['id'] for r in unfresh_rows])
                                     current_map=self._current_rows([r['id'] for r in unfresh_rows],scope)
-                                    to_commit=[]
+                                    to_commit=[];skip_records=[];now_iso=_utc_now_iso()
                                     for r in unfresh_rows:
                                         iid=r['id'];rev=rev_by_id[iid]
                                         current=current_map.get(iid)
@@ -992,22 +1230,33 @@ class AISearch:
                                         vframes=video_frames_by_id.get(iid)
                                         expected=source_contract(r,self.profile)
                                         visual_ready='cover' in vectors and (r['kind']!='video' or bool(vframes))
-                                        if expected is not None and not visual_ready and iid in saved_texts:
+                                        if expected is not None and not visual_ready:
+                                            rc,det=visual_skip_reasons.get(iid,('decode_failed','画像・動画のプレビューを取得できませんでした'))
+                                            skip_records.append((iid,'item',rev,rc,det,now_iso))
+                                            self._log_skip(r,'item',rc,det)
                                             contract_skipped_ids.add(iid)
-                                            continue
+                                            if iid in saved_texts:
+                                                continue
                                         to_commit.append((iid,rev,vectors,vframes,expected if visual_ready else None))
-                                        committed_ids.add(iid)
+                                        if iid not in contract_skipped_ids:
+                                            committed_ids.add(iid)
                                     if to_commit:
                                         self.store.put_many(to_commit)
+                                    if skip_records:
+                                        self.store.record_skips(skip_records)
                             else:
                                 _cancel_prefetch(cur_prefetch)
                                 if next_sub_rows and not self.cancel.is_set():
                                     next_prefetch=_start_visual_prefetch(next_sub_rows)
-                            newly_indexed_ids=[];did_infer_ids=set()
+                            newly_indexed_ids=[];did_infer_ids=set();page_skip_records=[]
                             for r in sub_rows:
                                 if self.cancel.is_set():break
                                 item_id=r['id']
                                 if item_id in stale_ids:
+                                    state['skipped']+=1
+                                    state['processed']+=1
+                                    continue
+                                if item_id in known_item_skips and (not want_all_pages or r['kind'] not in ('book','archive') or item_id in known_book_skips):
                                     state['skipped']+=1
                                     state['processed']+=1
                                     continue
@@ -1022,11 +1271,27 @@ class AISearch:
                                 if not tag_ready and state['indexed']>indexed_before:
                                     state['indexed']-=1;state['skipped']+=1
                                 if (not self.cancel.is_set()
-                                        and want_all_pages and r['kind'] in ('book','archive')):
+                                        and want_all_pages and r['kind'] in ('book','archive')
+                                        and item_id not in known_book_skips):
                                     try:
-                                        if self.pages.index_all_pages(item_id,scope):
+                                        if getattr(self.pages.index_all_pages,'__func__',None) is PageVectors.index_all_pages:
+                                            did_pages,page_skip=self.pages.index_all_pages_detailed(item_id,scope)
+                                        else:
+                                            did_pages,page_skip=self.pages.index_all_pages(item_id,scope),None
+                                        if did_pages:
                                             did_infer=True
-                                    except (PreviewUnavailable,ReaderChanged,PreviewBusyError,KeyError,OSError):
+                                        if page_skip is not None:
+                                            rc,det=page_skip
+                                            page_skip_records.append((item_id,'book_pages',revision(r),rc,det,_utc_now_iso()))
+                                            self._log_skip(r,'book_pages',rc,det)
+                                            if state['indexed']>indexed_before:
+                                                state['indexed']-=1;state['skipped']+=1
+                                        else:
+                                            self.store.clear_skips([item_id],scope_kind='book_pages')
+                                    except (PreviewUnavailable,ReaderChanged,PreviewBusyError,KeyError,OSError) as ex:
+                                        rc,det=classify_skip_reason(ex,r['kind'])
+                                        page_skip_records.append((item_id,'book_pages',revision(r),rc,det,_utc_now_iso()))
+                                        self._log_skip(r,'book_pages',rc,det)
                                         if state['indexed']>indexed_before:
                                             state['indexed']-=1;state['skipped']+=1
                                 if state['indexed']>indexed_before:
@@ -1034,6 +1299,8 @@ class AISearch:
                                     if did_infer:did_infer_ids.add(item_id)
                                     elif not continuing:state['reused']=state.get('reused',0)+1
                                 state['processed']+=1
+                            if page_skip_records:
+                                self.store.record_skips(page_skip_records)
                             if continuing and newly_indexed_ids and not self.cancel.is_set():
                                 with self.catalog._guard:
                                     self.continuation.check(state,newly_indexed_ids)
@@ -1053,6 +1320,8 @@ class AISearch:
                             cur_prefetch=next_prefetch
                         continue
                     fresh_set=self.store.fresh_ids(list(rows.values()))
+                    known_item_skips=self.store.skipped_ids_for_rows(list(rows.values()),'item') if not continuing else set()
+                    known_book_skips=self.store.skipped_ids_for_rows(list(rows.values()),'book_pages') if (want_all_pages and not continuing) else set()
                     for item_id in batch:
                         if self.cancel.is_set():break
                         did_infer=False
@@ -1062,18 +1331,27 @@ class AISearch:
                             state['skipped']+=1
                         else:
                             rev=revision(row)
-                            if item_id not in fresh_set:
+                            if item_id in known_item_skips and (not want_all_pages or row['kind'] not in ('book','archive') or item_id in known_book_skips):
+                                state['skipped']+=1
+                                state['processed']+=1
+                                if state['processed']%PROGRESS_INTERVAL==0:
+                                    with self.guard:
+                                        self.store.save_state({**saved(),'state':'cancelling' if self.cancel.is_set() else 'running'})
+                                continue
+                            if item_id not in fresh_set and item_id not in known_item_skips:
                                 text=row['title']+'\n'+row['relative_path']+'\n'+'、'.join(row['tags'])
                                 saved_text=self.store.text(row)
                                 vectors={'text':saved_text if saved_text is not None else self.encoder.encode('document',text[:4096])}
                                 did_infer=True
-                                video_frames=[]
+                                video_frames=[];item_skip_reason=None
                                 if 'cover' in self.profile.modalities and row['kind'] in ('image','book','archive'):
                                     try:
                                         source,_=self.previews.read_cover(item_id) if hasattr(self.previews,'read_cover') else self.previews.read(item_id)
                                         cover=self.encoder.encode('image',source)
                                         if cover is not None:vectors['cover']=cover
-                                    except (PreviewUnavailable,OSError):pass
+                                        else:item_skip_reason=('decode_failed','画像のAIエンコードに失敗しました')
+                                    except (PreviewUnavailable,OSError) as ex:
+                                        item_skip_reason=classify_skip_reason(ex,row['kind'])
                                 elif 'cover' in self.profile.modalities and row['kind']=='video':
                                     try:
                                         extracted=self.previews.video_representative_frames(item_id) if hasattr(self.previews,'video_representative_frames') else [(0,self.previews.read(item_id)[0])]
@@ -1083,7 +1361,10 @@ class AISearch:
                                             if vec is not None:video_frames.append((at_ms,vec))
                                         if video_frames:
                                             vectors['cover']=video_frames[0][1]
-                                    except (PreviewUnavailable,OSError):pass
+                                        else:
+                                            item_skip_reason=('decode_failed','動画フレームのAIエンコードに失敗しました')
+                                    except (PreviewUnavailable,OSError) as ex:
+                                        item_skip_reason=classify_skip_reason(ex,'video')
                                 # A cancelled multi-frame pass must not mark a partial video
                                 # as fresh or replace its previous complete revision.
                                 if row['kind']=='video' and self.cancel.is_set():
@@ -1100,10 +1381,13 @@ class AISearch:
                                     else:
                                         expected=source_contract(row,self.profile)
                                         visual_ready='cover' in vectors and (row['kind']!='video' or bool(video_frames))
-                                        if expected is not None and not visual_ready and saved_text is not None:
-                                            # A transient preview failure must not erase a usable
-                                            # legacy cover or mark missing content as refreshed.
+                                        if expected is not None and not visual_ready:
+                                            rc,det=item_skip_reason or ('decode_failed','画像・動画のプレビューを取得できませんでした')
+                                            self.store.record_skips([(item_id,'item',rev,rc,det,_utc_now_iso())])
+                                            self._log_skip(row,'item',rc,det)
                                             state['skipped']+=1
+                                            if saved_text is None:
+                                                self.store.put(item_id,rev,vectors,video_frames,source_contract=None)
                                         else:
                                             self.store.put(item_id,rev,vectors,video_frames,source_contract=expected if visual_ready else None);state['indexed']+=1
                             else:state['indexed']+=1
@@ -1114,13 +1398,34 @@ class AISearch:
                                 state['indexed']-=1;state['skipped']+=1
                         if (row is not None and not self.cancel.is_set()
                                 and scope and scope.get('book_pages')=='all_pages'
-                                and 'cover' in self.profile.modalities and row['kind'] in ('book','archive')):
+                                and 'cover' in self.profile.modalities and row['kind'] in ('book','archive')
+                                and item_id not in known_book_skips):
                             try:
-                                if self.pages.index_all_pages(item_id,scope):
+                                if getattr(self.pages.index_all_pages,'__func__',None) is PageVectors.index_all_pages:
+                                    did_pages,page_skip=self.pages.index_all_pages_detailed(item_id,scope)
+                                else:
+                                    did_pages,page_skip=self.pages.index_all_pages(item_id,scope),None
+                                if did_pages:
                                     did_infer=True
-                            except (PreviewUnavailable,ReaderChanged,PreviewBusyError,KeyError,OSError):
+                                if page_skip is not None:
+                                    rc,det=page_skip
+                                    self.store.record_skips([(item_id,'book_pages',rev,rc,det,_utc_now_iso())])
+                                    self._log_skip(row,'book_pages',rc,det)
+                                    if state['indexed']>indexed_before:
+                                        state['indexed']-=1;state['skipped']+=1
+                                else:
+                                    self.store.clear_skips([item_id],scope_kind='book_pages')
+                            except (PreviewUnavailable,ReaderChanged,PreviewBusyError,KeyError,OSError) as ex:
+                                rc,det=classify_skip_reason(ex,row['kind'])
+                                self.store.record_skips([(item_id,'book_pages',rev,rc,det,_utc_now_iso())])
+                                self._log_skip(row,'book_pages',rc,det)
                                 if state['indexed']>indexed_before:
                                     state['indexed']-=1;state['skipped']+=1
+                        elif (row is not None and not self.cancel.is_set()
+                                and scope and scope.get('book_pages')=='all_pages'
+                                and row['kind'] in ('book','archive')
+                                and item_id in known_book_skips and state['indexed']>indexed_before):
+                            state['indexed']-=1;state['skipped']+=1
                         if not continuing and not self.cancel.is_set() and state['indexed']>indexed_before and not did_infer:
                             state['reused']=state.get('reused',0)+1
                         if continuing and not self.cancel.is_set():

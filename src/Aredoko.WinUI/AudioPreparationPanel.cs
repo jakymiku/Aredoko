@@ -26,8 +26,9 @@ internal sealed class AudioPreparationPanel : IDisposable
     private bool VideoAudio=>client.SourceKind=="video";
     private string Subject=>VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio");
     public Expander Content {get;}
+    public FrameworkElement RootElement {get;}
 
-    public AudioPreparationPanel(AudioContentClient client,Func<JsonObject> conditions)
+    public AudioPreparationPanel(AudioContentClient client,Func<JsonObject> conditions,bool wrapInExpander=true)
     {
         this.client=client;this.conditions=conditions;
         var panel=new StackPanel{Spacing=8};
@@ -44,9 +45,11 @@ internal sealed class AudioPreparationPanel : IDisposable
         panel.Children.Add(stateRow);
         var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
         actions.Children.Add(start);actions.Children.Add(cancel);panel.Children.Add(actions);
-        Content=new Expander{Header=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Content=panel,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        Content=new Expander{Header=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Content=wrapInExpander?panel:new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        var card=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=new StackPanel{Spacing=8,Children={new TextBlock{Text=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Style=(Style)Application.Current.Resources["BodyStrongTextBlockStyle"]},panel}}};
+        RootElement=wrapInExpander?Content:card;
         var automationPrefix=VideoAudio?"VideoAudioContent":"AudioContent";
-        AutomationProperties.SetAutomationId(Content,automationPrefix+"Options");
+        AutomationProperties.SetAutomationId(RootElement,automationPrefix+"Options");
         AutomationProperties.SetAutomationId(status,automationPrefix+"Status");
         AutomationProperties.SetAutomationId(currentItem,automationPrefix+"CurrentItem");
         AutomationProperties.SetAutomationId(progress,automationPrefix+"Progress");
@@ -56,17 +59,30 @@ internal sealed class AudioPreparationPanel : IDisposable
         start.Content=AppText.L("AI検索データを作成", "Build AI Index");
         ToolTipService.SetToolTip(start,AppText.L($"作成済みの{Subject}は再利用します。残りがある場合はもう一度押すと続きへ進みます", $"Already indexed {Subject} items are reused. Click again to process remaining items."));
         ToolTipService.SetToolTip(cancel,AppText.L("完了分は保存済みです。処理中の対象のみ次回やり直します", "Completed items are saved. Only the active item will re-run next time."));
-        Content.Expanding+=async(_,_)=>{if(disposed)return;timer.Start();await RefreshAsync();};
-        Content.SizeChanged+=(_,args)=>
+        if(wrapInExpander)
         {
-            if(!disposed&&Content.IsExpanded&&args.NewSize.Height>args.PreviousSize.Height)Content.StartBringIntoView();
-        };
-        Content.Collapsed+=(_,_)=>timer.Stop();
+            Content.Expanding+=async(_,_)=>{if(disposed)return;timer.Start();await RefreshAsync();};
+            Content.SizeChanged+=(_,args)=>
+            {
+                if(!disposed&&Content.IsExpanded&&args.NewSize.Height>args.PreviousSize.Height)Content.StartBringIntoView();
+            };
+            Content.Collapsed+=(_,_)=>timer.Stop();
+        }
         timer.Tick+=Tick;
         start.Click+=async(_,_)=>await CommandAsync(true);
         cancel.Click+=async(_,_)=>await CommandAsync(false);
-        status.Text=AppText.L($"展開すると{Subject}の準備状況を確認できます。", $"Expand to check {Subject} preparation status.");
+        status.Text=wrapInExpander
+            ? AppText.L($"展開すると{Subject}の準備状況を確認できます。", $"Expand to check {Subject} preparation status.")
+            : AppText.L($"{Subject}の準備状況を確認しています…", $"Checking {Subject} preparation status…");
     }
+
+    public async Task StartObservingAsync()
+    {
+        if(disposed)return;
+        if(!timer.IsEnabled)timer.Start();
+        await RefreshAsync();
+    }
+    public void StopObserving()=>timer.Stop();
 
     private async void Tick(object? sender,object e)=>await RefreshAsync();
     private void Apply(AudioContentStatus value)

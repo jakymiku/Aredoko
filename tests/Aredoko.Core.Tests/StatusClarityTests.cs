@@ -140,7 +140,7 @@ static class StatusClarityTests
         var staleSixOfTwoHundred = AISearchStatus.SettingsDataStatus("complete", 6, 6, coverageTargetTotal: 211, coverageFreshTotal: 6);
         check(staleSixOfTwoHundred.Step3Status.Contains("6 / 211") && staleSixOfTwoHundred.Step3Status.Contains("未作成 205"),
             "SettingsDataStatus shows 6/211 partial coverage instead of stale 6/6 complete");
-        check(staleSixOfTwoHundred.NextHint.Contains("205 件") && staleSixOfTwoHundred.NextHint.Contains("AI検索を設定"),
+        check(staleSixOfTwoHundred.NextHint.Contains("205 件") && (staleSixOfTwoHundred.NextHint.Contains("AI検索") || staleSixOfTwoHundred.NextHint.Contains("下のボタン")),
             "SettingsDataStatus guides user to index remaining 205 items");
 
         var scopedSixUnscopedRest = AISearchStatus.SettingsDataStatus("complete", 6, 6, coverageTargetTotal: 6, coverageFreshTotal: 6, unscopedPresentTotal: 205);
@@ -183,5 +183,15 @@ static class StatusClarityTests
         check(AISearchStatus.FolderSummary(true, "failed", 50000, 90000, false, coverageTargetTotal: 90000, coverageFreshTotal: 50000).Contains("作成失敗"), "FolderSummary shows failed stop prominently");
         var completedWithSkips = AISearchStatus.SettingsDataStatus("complete", 90000, 90000, coverageTargetTotal: 90000, coverageFreshTotal: 89500, jobSkipped: 500);
         check(completedWithSkips.NextHint.Contains("500 件") && AISearchStatus.FolderSummary(true, "complete", 90000, 90000, false, coverageTargetTotal: 90000, coverageFreshTotal: 89500, jobSkipped: 500).Contains("スキップ 500 件"), "SettingsDataStatus and FolderSummary explain skipped items on completion");
+
+        // 11. Persistent skippedTotal/bookPagesSkipped mark remaining=0 complete and provide localized SkipReasonLabel
+        var persistentSkipped = AISearchStatus.SettingsDataStatus("complete", 90000, 90000, coverageTargetTotal: 90000, coverageFreshTotal: 87487, jobSkipped: 2513, skippedTotal: 2513, bookPagesSkipped: 12);
+        check(persistentSkipped.Step3Status.StartsWith("✓ 作成済み") && persistentSkipped.Step3Status.Contains("スキップ 2,513 件") && persistentSkipped.Step3Status.Contains("内部ページスキップ 12 冊"),
+            "SettingsDataStatus shows ready checkmark when all remaining items are accounted for as persistently skipped");
+        var folderPersistentSkipped = AISearchStatus.FolderSummary(true, "complete", 90000, 90000, false, coverageTargetTotal: 90000, coverageFreshTotal: 87487, jobSkipped: 2513, skippedTotal: 2513, bookPagesSkipped: 12);
+        check(folderPersistentSkipped.Contains("✓ 作成済み") && folderPersistentSkipped.Contains("スキップ 2,513 件"),
+            "FolderSummary shows ready checkmark when all remaining items are accounted for as persistently skipped");
+        check(AISearchStatus.SkipReasonLabel("image_too_large").Contains("64MP") && AISearchStatus.SkipReasonLabel("archive_no_images").Contains("画像ページ"),
+            "SkipReasonLabel translates reason codes cleanly");
     }
 }

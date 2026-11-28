@@ -41,6 +41,7 @@ public sealed class AIScopeEditor : IDisposable
     public event Action? StateChanged;
     public event Action? ScopeEdited;
     public Expander Content {get;}
+    public FrameworkElement RootElement {get;}
     public bool Saving=>saving;
     public bool Ready=>!initializing&&!saving&&!counting&&confirmed&&!Dirty&&saved is not null&&target>0;
     public bool HasUnsavedChanges=>!initializing&&!closed&&Dirty;
@@ -63,7 +64,7 @@ public sealed class AIScopeEditor : IDisposable
         return JsonNode.DeepEquals(baseNormalized,draft);
     }
 
-    public AIScopeEditor(LibraryApi api,Action<JsonObject?> applied)
+    public AIScopeEditor(LibraryApi api,Action<JsonObject?> applied,bool wrapInExpander=true)
     {
         this.api=api;this.applied=applied;
         AutomationProperties.SetAutomationId(all,"AIScopeAllRoots");
@@ -100,28 +101,45 @@ public sealed class AIScopeEditor : IDisposable
         all.Checked+=(_,_)=>Changed();all.Unchecked+=(_,_)=>Changed();
         kind.SelectionChanged+=(_,_)=>Changed();bookPages.SelectionChanged+=(_,_)=>BookPagesChanged();shelfMode.SelectionChanged+=(_,_)=>Changed();shelf.TextChanged+=(_,_)=>Changed();
         // Bound the expanding settings extent even with hundreds of roots.
-        var rootViewport=new ScrollViewer {Content=FormScrollContent.Wrap(rootList),MaxHeight=160,
+        var rootViewport=new ScrollViewer {Content=FormScrollContent.Wrap(rootList),MaxHeight=wrapInExpander?160:220,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
         AutomationProperties.SetAutomationId(rootViewport,"AIScopeRootsScroll");
         AutomationProperties.SetName(rootViewport,AppText.L("AI対象フォルダ一覧", "AI target folder list"));
         var rootPager=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8};
         rootPager.Children.Add(rootPrevious);rootPager.Children.Add(rootPage);rootPager.Children.Add(rootNext);
-        foreach(var element in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath,kind,bookPages,shelfMode,shelf})fields.Children.Add(element);
         var panel=new StackPanel {Spacing=12};
         var scopeNote=new TextBlock {Text=AppText.L("AI検索の対象範囲（文字検索には影響しません）", "AI search target scope (does not affect text search)"),TextWrapping=TextWrapping.Wrap};
         ToolTipService.SetToolTip(scopeNote,AppText.L("AI検索とこれから作るAI検索データに適用します。作成済みデータやモデルは変更しません。", "Applies to AI search and new AI indexes. Does not modify existing indexes or models."));
         panel.Children.Add(scopeNote);
-        panel.Children.Add(fields);
+        if(wrapInExpander)
+        {
+            foreach(var element in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath,kind,bookPages,shelfMode,shelf})fields.Children.Add(element);
+            panel.Children.Add(fields);
+        }
+        else
+        {
+            var twoCol=new Grid {ColumnSpacing=16,RowSpacing=8};
+            twoCol.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
+            twoCol.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
+            var leftCol=new StackPanel {Spacing=8};
+            foreach(var el in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath})leftCol.Children.Add(el);
+            var rightCol=new StackPanel {Spacing=10};
+            foreach(var el in new UIElement[]{kind,bookPages,shelfMode,shelf})rightCol.Children.Add(el);
+            Grid.SetColumn(leftCol,0);Grid.SetColumn(rightCol,1);
+            twoCol.Children.Add(leftCol);twoCol.Children.Add(rightCol);
+            panel.Children.Add(twoCol);
+        }
         var scopeActions=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8};
         scopeActions.Children.Add(refresh);scopeActions.Children.Add(save);scopeActions.Children.Add(revert);
         panel.Children.Add(scopeActions);panel.Children.Add(feedback);
         var countPanel=new StackPanel {Spacing=4};
         for(int i=0;i<counts.Length;i++){AutomationProperties.SetAutomationId(counts[i],$"AIScopeCount{i}");countPanel.Children.Add(counts[i]);}
         panel.Children.Add(countPanel);
-        Content=new Expander {Header=AppText.L("AI検索の対象範囲", "AI Search Scope"),Content=panel,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-        AutomationProperties.SetAutomationId(Content,"AIScopeOptions");
-        Content.Loaded+=async(_,_)=>{if(initializing&&!closed&&!initializationStarted){initializationStarted=true;await InitializeAsync();}};
+        Content=new Expander {Header=AppText.L("AI検索の対象範囲", "AI Search Scope"),Content=wrapInExpander?panel:new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        RootElement=wrapInExpander?Content:panel;
+        AutomationProperties.SetAutomationId(RootElement,"AIScopeOptions");
+        RootElement.Loaded+=async(_,_)=>{if(initializing&&!closed&&!initializationStarted){initializationStarted=true;await InitializeAsync();}};
         refresh.Click+=async(_,_)=>await RefreshCountsAsync();
         save.Click+=async(_,_)=>await SaveAsync();
         revert.Click+=async(_,_)=>{Restore(saved??Empty());await RefreshCountsAsync();};

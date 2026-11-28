@@ -47,6 +47,19 @@ public static class AISearchStatus
         _ => state
     };
 
+    public static string SkipReasonLabel(string reasonCode) => reasonCode switch
+    {
+        "image_too_large" => AppText.L("画像サイズ / 画素数上限超過 (8MB / 64MP超)", "Image exceeds size/pixel limit (8 MB / 64 MP)"),
+        "video_too_large" => AppText.L("動画サイズ上限超過", "Video exceeds size limit"),
+        "archive_no_images" => AppText.L("アーカイブ内に画像ページなし", "No supported image pages in archive"),
+        "archive_unsupported" => AppText.L("非対応・破損・暗号化アーカイブ (ZIP64等)", "Unsupported, corrupt, or encrypted archive"),
+        "file_unavailable" => AppText.L("元ファイルが見つからない / アクセス不可", "Source file unavailable or excluded"),
+        "busy_timeout" => AppText.L("読込タイムアウト (再試行可能)", "Read timeout (retryable)"),
+        "partial_pages_unreadable" => AppText.L("一部ページが読込不可 / 上限超過", "Some inner pages unreadable or oversized"),
+        "decode_failed" => AppText.L("画像・動画のデコード失敗", "Image or video decode failed"),
+        _ => string.IsNullOrWhiteSpace(reasonCode) ? AppText.L("その他", "Other") : reasonCode
+    };
+
     public static (string Step3Status, string NextHint) SettingsDataStatus(
         string jobState,
         int jobProcessed,
@@ -59,7 +72,9 @@ public static class AISearchStatus
         int bookPagesRemaining = 0,
         int bookTargetTotal = 0,
         int jobSkipped = 0,
-        string jobError = "")
+        string jobError = "",
+        int skippedTotal = 0,
+        int bookPagesSkipped = 0)
     {
         if (jobState == "running")
         {
@@ -89,33 +104,49 @@ public static class AISearchStatus
         if (coverageTargetTotal is int target && coverageFreshTotal is int fresh)
         {
             var clampedFresh = Math.Clamp(fresh, 0, Math.Max(0, target));
-            var remaining = Math.Max(0, target - clampedFresh);
-            var skipNote = jobState == "complete" && jobSkipped > 0
-                ? AppText.L($"（※前回実行で {jobSkipped:N0} 件が画像上限超過または読込不可のためスキップされました）", $" (Note: {jobSkipped:N0} item(s) were skipped on the last run due to size limits or read errors.)")
-                : "";
+            var clampedSkipped = Math.Clamp(skippedTotal, 0, Math.Max(0, target - clampedFresh));
+            var remaining = Math.Max(0, target - clampedFresh - clampedSkipped);
+            var skipNote = clampedSkipped > 0
+                ? AppText.L($"（※スキップ {clampedSkipped:N0} 件は下の「スキップされた作品・理由」で原因確認・再試行できます）", $" ({clampedSkipped:N0} skipped item(s) can be inspected and retried below.)")
+                : (jobState == "complete" && jobSkipped > 0
+                    ? AppText.L($"（※前回実行で {jobSkipped:N0} 件が画像上限超過または読込不可のためスキップされました）", $" (Note: {jobSkipped:N0} item(s) were skipped on the last run due to size limits or read errors.)")
+                    : "");
             if (target == 0)
             {
                 if (unscopedPresentTotal > 0)
                     return (AppText.L($"対象外（全 {unscopedPresentTotal:N0} 件がAI対象外）", $"Out of scope ({unscopedPresentTotal:N0} excluded)"),
-                        AppText.L("登録フォルダがAI検索の対象範囲に含まれていません。［AI検索を設定］の「対象範囲」を確認してください。", "Registered folders are excluded from AI search scope. Check Scope in Configure AI."));
+                        AppText.L("登録フォルダがAI検索の対象範囲に含まれていません。［AI検索］タブの「対象範囲」を確認してください。", "Registered folders are excluded from AI search scope. Check Scope in the AI Search tab."));
                 return (AppText.L("対象なし（0 件）", "No items (0)"),
-                    AppText.L("作品を追加すると［AI検索を設定］からAI検索データを作成できます。", "Add items to build AI search data from Configure AI."));
+                    AppText.L("作品を追加すると［AI検索］タブからAI検索データを作成できます。", "Add items to build AI search data from the AI Search tab."));
             }
-            if (clampedFresh == 0)
+            if (clampedFresh == 0 && clampedSkipped == 0)
                 return (AppText.L($"未作成（0 / {target:N0} 件）", $"Not built (0 / {target:N0})"),
-                    AppText.L($"対象 {target:N0} 件のAI検索データが未作成です。［AI検索を設定］から作成できます。", $"{target:N0} target item(s) have no AI index yet. Build it in Configure AI.") + skipNote);
+                    AppText.L($"対象 {target:N0} 件のAI検索データが未作成です。下のボタンまたは［AI検索］タブから作成できます。", $"{target:N0} target item(s) have no AI index yet. Build it below or in the AI Search tab."));
             if (remaining > 0 && bookPagesRemaining > 0)
                 return (AppText.L($"一部作成（{clampedFresh:N0} / {target:N0} 件・未作成 {remaining:N0} 件 · 内部ページ {bookPagesRemaining:N0} 冊）", $"Partial ({clampedFresh:N0} / {target:N0} · {remaining:N0} remaining · {bookPagesRemaining:N0} book(s) pages)"),
-                    AppText.L($"未作成の作品が {remaining:N0} 件、本・CBZの内部ページが {bookPagesRemaining:N0} 冊あります。下のボタンまたは［AI検索を設定］から追加作成できます。", $"{remaining:N0} item(s) and {bookPagesRemaining:N0} book(s) inner pages remaining. Build them below or in Configure AI.") + skipNote);
+                    AppText.L($"未作成の作品が {remaining:N0} 件、本・CBZの内部ページが {bookPagesRemaining:N0} 冊あります。下のボタンから追加作成できます。", $"{remaining:N0} item(s) and {bookPagesRemaining:N0} book(s) inner pages remaining. Build them below.") + skipNote);
             if (remaining > 0)
                 return (AppText.L($"一部作成（{clampedFresh:N0} / {target:N0} 件・未作成 {remaining:N0} 件）", $"Partial ({clampedFresh:N0} / {target:N0}, {remaining:N0} remaining)"),
-                    AppText.L($"未作成の作品が {remaining:N0} 件あります。［AI検索を設定］からAI検索データを追加作成できます。", $"{remaining:N0} unindexed item(s) remaining. Add them from Configure AI.") + skipNote);
+                    AppText.L($"未作成の作品が {remaining:N0} 件あります。下のボタンからAI検索データを追加作成できます。", $"{remaining:N0} unindexed item(s) remaining. Build them below.") + skipNote);
             if (bookPagesRemaining > 0)
                 return (AppText.L($"一部作成（基本 {clampedFresh:N0}/{target:N0} · 内部ページ未作成 {bookPagesRemaining:N0} 冊）", $"Partial (base {clampedFresh:N0}/{target:N0} · {bookPagesRemaining:N0} book(s) inner pages remaining)"),
-                    AppText.L($"本・CBZの内部ページが {bookPagesRemaining:N0} 冊未作成です。下のボタンまたは［AI検索を設定］から作成済み分をスキップして追加作成できます。", $"{bookPagesRemaining:N0} book/CBZ item(s) still need inner page indexing. Build them below or in Configure AI (already indexed items are skipped).") + skipNote);
+                    AppText.L($"本・CBZの内部ページが {bookPagesRemaining:N0} 冊未作成です。下のボタンから作成済み分をスキップして追加作成できます。", $"{bookPagesRemaining:N0} book/CBZ item(s) still need inner page indexing. Build them below (already indexed items are skipped).") + skipNote);
+            if (clampedSkipped > 0 || bookPagesSkipped > 0)
+            {
+                var skipBitsJa = new List<string>();
+                var skipBitsEn = new List<string>();
+                if (clampedSkipped > 0) { skipBitsJa.Add($"スキップ {clampedSkipped:N0} 件"); skipBitsEn.Add($"{clampedSkipped:N0} skipped"); }
+                if (bookPagesSkipped > 0) { skipBitsJa.Add($"内部ページスキップ {bookPagesSkipped:N0} 冊"); skipBitsEn.Add($"{bookPagesSkipped:N0} book page skip(s)"); }
+                var skipJoinJa = string.Join("・", skipBitsJa);
+                var skipJoinEn = string.Join(", ", skipBitsEn);
+                var unscopedJa = unscopedPresentTotal > 0 ? $" · 対象外 {unscopedPresentTotal:N0} 件" : "";
+                var unscopedEn = unscopedPresentTotal > 0 ? $" · {unscopedPresentTotal:N0} excluded" : "";
+                return (AppText.L($"✓ 作成済み（{clampedFresh:N0}/{target:N0} · {skipJoinJa}{unscopedJa}）", $"✓ Ready ({clampedFresh:N0}/{target:N0} · {skipJoinEn}{unscopedEn})"),
+                    AppText.L($"未作成の作品はありません（{skipJoinJa}）。「スキップ詳細を見る」で原因確認・再試行できます。", $"No unindexed items remain ({skipJoinEn}). Open Skip Details to inspect reasons or retry."));
+            }
             if (unscopedPresentTotal > 0)
                 return (AppText.L($"対象分は作成済み（{clampedFresh:N0}/{target:N0} · 対象外 {unscopedPresentTotal:N0} 件）", $"Scoped ready ({clampedFresh:N0}/{target:N0} · {unscopedPresentTotal:N0} excluded)"),
-                    AppText.L($"AI対象外のフォルダに {unscopedPresentTotal:N0} 件あります。含める場合は［AI検索を設定］の「対象範囲」を確認してください。", $"{unscopedPresentTotal:N0} item(s) are in excluded folders. Update Scope in Configure AI to include them."));
+                    AppText.L($"AI対象外のフォルダに {unscopedPresentTotal:N0} 件あります。含める場合は［AI検索］タブの「対象範囲」を確認してください。", $"{unscopedPresentTotal:N0} item(s) are in excluded folders. Update Scope in the AI Search tab to include them."));
             return (AppText.L($"✓ 作成済み（{clampedFresh:N0}/{target:N0}）", $"✓ Ready ({clampedFresh:N0}/{target:N0})"),
                 AppText.L("AI検索の準備が整っています。検索欄の［AI］から使えます。", "AI search is ready. Switch to [AI] in the search bar to try it."));
         }
@@ -123,8 +154,8 @@ public static class AISearchStatus
         return jobState switch
         {
             "complete" => (AppText.L($"✓ 作成済み（{jobProcessed:N0}/{jobTotal:N0}）", $"✓ Ready ({jobProcessed:N0}/{jobTotal:N0})"), AppText.L("AI検索の準備が整っています。検索欄の［AI］から使えます。", "AI search is ready. Switch to [AI] in the search bar to try it.")),
-            "partial" or "cancelled" or "interrupted" => (AppText.L($"一部作成（{jobProcessed:N0}/{jobTotal:N0}）", $"Partial ({jobProcessed:N0}/{jobTotal:N0})"), AppText.L("［AI検索を設定］から残りのAI検索データを作成できます。", "Build the remaining AI search index from Configure AI.")),
-            _ => (AppText.L("未作成", "Not built"), AppText.L("［AI検索を設定］から対象フォルダのAI検索データを作成できます。", "Build the AI search index for target folders from Configure AI."))
+            "partial" or "cancelled" or "interrupted" => (AppText.L($"一部作成（{jobProcessed:N0}/{jobTotal:N0}）", $"Partial ({jobProcessed:N0}/{jobTotal:N0})"), AppText.L("［AI検索］タブから残りのAI検索データを作成できます。", "Build the remaining AI search index from the AI Search tab.")),
+            _ => (AppText.L("未作成", "Not built"), AppText.L("［AI検索］タブから対象フォルダのAI検索データを作成できます。", "Build the AI search index for target folders from the AI Search tab."))
         };
     }
 
@@ -142,7 +173,9 @@ public static class AISearchStatus
         int bookPagesRemaining = 0,
         int bookTargetTotal = 0,
         int jobSkipped = 0,
-        string jobError = "")
+        string jobError = "",
+        int skippedTotal = 0,
+        int bookPagesSkipped = 0)
     {
         if (!available)
             return AppText.L("AI検索データ: 未設定（設定 → AI から準備できます）", "AI Index: Not set up (configure in Settings → AI)");
@@ -164,17 +197,19 @@ public static class AISearchStatus
         if (coverageTargetTotal is int target && coverageFreshTotal is int fresh)
         {
             var clampedFresh = Math.Clamp(fresh, 0, Math.Max(0, target));
-            var remaining = Math.Max(0, target - clampedFresh);
-            var skipTag = jobState == "complete" && jobSkipped > 0
-                ? AppText.L($" · スキップ {jobSkipped:N0} 件", $" · {jobSkipped:N0} skipped")
-                : "";
+            var clampedSkipped = Math.Clamp(skippedTotal, 0, Math.Max(0, target - clampedFresh));
+            var remaining = Math.Max(0, target - clampedFresh - clampedSkipped);
+            var effectiveSkipped = clampedSkipped > 0 ? clampedSkipped : (jobState == "complete" ? jobSkipped : 0);
+            var skipTag = effectiveSkipped > 0
+                ? AppText.L($" · スキップ {effectiveSkipped:N0} 件", $" · {effectiveSkipped:N0} skipped")
+                : (bookPagesSkipped > 0 ? AppText.L($" · 内部ページスキップ {bookPagesSkipped:N0} 冊", $" · {bookPagesSkipped:N0} book page skip(s)") : "");
             if (target == 0)
             {
                 return unscopedPresentTotal > 0
                     ? AppText.L($"AI検索データ: 対象外（全 {unscopedPresentTotal:N0} 件がAI対象外）", $"AI Index: Out of scope ({unscopedPresentTotal:N0} excluded)")
                     : AppText.L("AI検索データ: 対象なし（0 件）", "AI Index: No items in scope (0)");
             }
-            if (clampedFresh == 0)
+            if (clampedFresh == 0 && clampedSkipped == 0)
                 return AppText.L($"AI検索データ: 未作成（対象 {target:N0} 件{skipTag}）", $"AI Index: Not built ({target:N0} in scope{skipTag})");
             if (remaining > 0 && bookPagesRemaining > 0)
                 return AppText.L($"AI検索データ: {clampedFresh:N0} / {target:N0} 件作成済み（未作成 {remaining:N0} 件 · 内部ページ {bookPagesRemaining:N0} 冊{skipTag}）", $"AI Index: {clampedFresh:N0} / {target:N0} built ({remaining:N0} remaining · {bookPagesRemaining:N0} book(s) pages{skipTag})");
@@ -183,8 +218,8 @@ public static class AISearchStatus
             if (bookPagesRemaining > 0)
                 return AppText.L($"AI検索データ: 基本作成済み（内部ページ未作成 {bookPagesRemaining:N0} 冊{skipTag}）", $"AI Index: Base ready ({bookPagesRemaining:N0} book(s) inner pages remaining{skipTag})");
             return unscopedPresentTotal > 0
-                ? AppText.L($"AI検索データ: ✓ 対象分作成済み（{clampedFresh:N0} / {target:N0} 件 · 対象外 {unscopedPresentTotal:N0} 件）", $"AI Index: ✓ Scoped ready ({clampedFresh:N0} / {target:N0} · {unscopedPresentTotal:N0} excluded)")
-                : AppText.L($"AI検索データ: ✓ 作成済み（{clampedFresh:N0} / {target:N0} 件）", $"AI Index: ✓ Ready ({clampedFresh:N0} / {target:N0})");
+                ? AppText.L($"AI検索データ: ✓ 対象分作成済み（{clampedFresh:N0} / {target:N0} 件{skipTag} · 対象外 {unscopedPresentTotal:N0} 件）", $"AI Index: ✓ Scoped ready ({clampedFresh:N0} / {target:N0}{skipTag} · {unscopedPresentTotal:N0} excluded)")
+                : AppText.L($"AI検索データ: ✓ 作成済み（{clampedFresh:N0} / {target:N0} 件{skipTag}）", $"AI Index: ✓ Ready ({clampedFresh:N0} / {target:N0}{skipTag})");
         }
         return jobState switch
         {

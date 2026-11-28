@@ -562,5 +562,15 @@ internal static class UiStrings
         ["タグ候補を生成中です。完了後にやり直してください。"] = "Tag suggestions already running. Try again after completion.",
         ["AI検索または索引を処理中です。完了後にタグ候補を生成してください。"] = "AI search or indexing active. Retry tag suggestions after completion.",
         ["AI索引を作成中です。完了後にタグ候補を生成してください。"] = "AI index build in progress. Retry tag suggestions after completion.",
+        ["⚠ スキップ詳細を見る"] = "⚠ View skip details",
+        ["↻ スキップ分を再試行"] = "↻ Retry skipped",
+        ["ログの表示と容量管理"] = "Log Viewer & Size Limit",
+        ["ログ使用量を確認しています…"] = "Checking log disk usage…",
+        ["ログファイルの最大容量"] = "Max log storage limit",
+        ["古いログを整理"] = "Clean up old logs",
+        ["ログフォルダを開く"] = "Open log folder",
+        ["表示するログ"] = "Log file to view",
+        ["再読込"] = "Reload",
+        ["マスクしてコピー"] = "Copy (redacted)",
     };
 }
