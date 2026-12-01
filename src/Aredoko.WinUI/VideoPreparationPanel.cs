@@ -41,7 +41,7 @@ internal sealed class VideoPreparationPanel : IDisposable
         Grid.SetColumn(statusStack,1);
         stateRow.Children.Add(stateArt);stateRow.Children.Add(statusStack);
         panel.Children.Add(stateRow);
-        var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8};
+        var actions=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8};
         actions.Children.Add(start);actions.Children.Add(cancel);panel.Children.Add(actions);
         Content=new Expander{Header=AppText.L("動画の場面", "Video Scenes"),Content=wrapInExpander?panel:new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
         var card=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=new StackPanel{Spacing=8,Children={new TextBlock{Text=AppText.L("動画の場面", "Video Scenes"),Style=(Style)Application.Current.Resources["BodyStrongTextBlockStyle"]},panel}}};

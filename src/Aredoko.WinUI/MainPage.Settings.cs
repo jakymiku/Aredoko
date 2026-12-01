@@ -25,6 +25,7 @@ public sealed partial class MainPage
     private string lastAiScopeInvalidHint="";
     private bool logViewerPopulating;
     private string selectedLogFileId="";
+    private bool? lastSettingsStepCompact, lastSettingsRowStacked, lastSettingsTilesStacked, lastSettingsAiTopStacked, lastSettingsAiMediaStacked;
 
     private async void Navigation_ItemInvoked(NavigationView sender,NavigationViewItemInvokedEventArgs args)
     {
@@ -67,9 +68,111 @@ public sealed partial class MainPage
         if(category is "all" or "ai")_ = ActivateInlineAISettingsAsync(aiScrollTarget);
         else DeactivateInlineAISettings();
         if(category is "all" or "maintenance")_ = LoadLogViewerAsync();
+        UpdateSettingsLayout();
         if(aiScrollTarget is null)SettingsScroll?.ChangeView(null,0,null,true);
         RestoreNavigation();
         if(ready&&settingsHubOpen)RememberCurrentLocation();
+    }
+
+    private void SettingsHubView_SizeChanged(object sender,SizeChangedEventArgs e)=>UpdateSettingsLayout();
+
+    private void UpdateSettingsLayout()
+    {
+        var w=SettingsHubView is {ActualWidth:>0}?SettingsHubView.ActualWidth:LibraryLayout?.ActualWidth??0;
+        if(w<=0)return;
+
+        if(SettingsAIStepGrid is not null&&SettingsAIStepGrid.Children.Count==4&&SettingsAIStepGrid.ColumnDefinitions.Count>=4)
+        {
+            var stepCompact=w<760;
+            if(stepCompact!=lastSettingsStepCompact)
+            {
+                lastSettingsStepCompact=stepCompact;
+                SettingsAIStepGrid.ColumnDefinitions[2].Width=stepCompact?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                SettingsAIStepGrid.ColumnDefinitions[3].Width=stepCompact?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                for(var i=0;i<4;i++)
+                {
+                    if(SettingsAIStepGrid.Children[i] is FrameworkElement tile)
+                    {
+                        Grid.SetRow(tile,stepCompact?i/2:0);
+                        Grid.SetColumn(tile,stepCompact?i%2:i);
+                    }
+                }
+            }
+        }
+
+        var rowStacked=w<620;
+        if(rowStacked!=lastSettingsRowStacked)
+        {
+            lastSettingsRowStacked=rowStacked;
+            foreach(var rowGrid in new[]{SettingsRowLanguage,SettingsRowTheme,SettingsRowWheel,SettingsRowDoubleClick,SettingsRowClickDetails,SettingsRowGuide,SettingsRowClearHistory})
+            {
+                if(rowGrid is null||rowGrid.ColumnDefinitions.Count<2||rowGrid.Children.Count<2)continue;
+                rowGrid.ColumnDefinitions[1].Width=rowStacked?new GridLength(0):GridLength.Auto;
+                if(rowGrid.Children[0] is FrameworkElement label)Grid.SetColumnSpan(label,rowStacked?2:1);
+                if(rowGrid.Children[1] is FrameworkElement ctrl)
+                {
+                    Grid.SetRow(ctrl,rowStacked?1:0);
+                    Grid.SetColumn(ctrl,rowStacked?0:1);
+                    Grid.SetColumnSpan(ctrl,rowStacked?2:1);
+                }
+            }
+        }
+
+        var tilesStacked=w<680;
+        if(tilesStacked!=lastSettingsTilesStacked)
+        {
+            lastSettingsTilesStacked=tilesStacked;
+            foreach(var tileGrid in new[]{SettingsLibraryTilesGrid,SettingsMaintenanceTilesGrid})
+            {
+                if(tileGrid is null||tileGrid.ColumnDefinitions.Count<3||tileGrid.Children.Count<3)continue;
+                tileGrid.ColumnDefinitions[1].Width=tilesStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                tileGrid.ColumnDefinitions[2].Width=tilesStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                for(var i=0;i<3;i++)
+                {
+                    if(tileGrid.Children[i] is FrameworkElement tile)
+                    {
+                        Grid.SetRow(tile,tilesStacked?i:0);
+                        Grid.SetColumn(tile,tilesStacked?0:i);
+                    }
+                }
+            }
+        }
+
+        if(inlineTopGrid is not null&&inlineTopGrid.ColumnDefinitions.Count>=2&&inlineTopGrid.Children.Count>=2)
+        {
+            var topStacked=w<760;
+            if(topStacked!=lastSettingsAiTopStacked)
+            {
+                lastSettingsAiTopStacked=topStacked;
+                inlineTopGrid.ColumnDefinitions[1].Width=topStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                if(inlineTopGrid.Children[0] is FrameworkElement c0)Grid.SetColumnSpan(c0,topStacked?2:1);
+                if(inlineTopGrid.Children[1] is FrameworkElement c1)
+                {
+                    Grid.SetRow(c1,topStacked?1:0);
+                    Grid.SetColumn(c1,topStacked?0:1);
+                    Grid.SetColumnSpan(c1,topStacked?2:1);
+                }
+            }
+        }
+
+        if(inlineMediaGrid is not null&&inlineMediaGrid.ColumnDefinitions.Count>=3&&inlineMediaGrid.Children.Count>=3)
+        {
+            var mediaStacked=w<920;
+            if(mediaStacked!=lastSettingsAiMediaStacked)
+            {
+                lastSettingsAiMediaStacked=mediaStacked;
+                inlineMediaGrid.ColumnDefinitions[1].Width=mediaStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                inlineMediaGrid.ColumnDefinitions[2].Width=mediaStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                for(var i=0;i<3;i++)
+                {
+                    if(inlineMediaGrid.Children[i] is FrameworkElement card)
+                    {
+                        Grid.SetRow(card,mediaStacked?i:0);
+                        Grid.SetColumn(card,mediaStacked?0:i);
+                    }
+                }
+            }
+        }
     }
 
     private async Task OpenSettingsAsync(string? category=null,string? aiScrollTarget=null)

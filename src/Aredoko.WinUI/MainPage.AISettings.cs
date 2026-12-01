@@ -18,6 +18,7 @@ public sealed partial class MainPage
     private VideoPreparationPanel? inlineVideoPrep;
 
     private Border? inlineModelCard, inlineResourceCard, inlineScopeCard, inlineSkipCard, inlineJobsCard;
+    private Grid? inlineTopGrid, inlineMediaGrid;
     private ComboBox? inlineModelChoice, inlineModeChoice, inlineIdleChoice, inlinePauseChoice, inlineSkipReasonFilter;
     private Button? inlineModelApply, inlineSaveResource, inlineStartBtn, inlineCancelBtn, inlinePlanContBtn, inlineStartContBtn;
     private Button? inlineResumeBooks, inlineResumeChunks, inlineResumeCont, inlineReleaseBtn;
@@ -67,6 +68,10 @@ public sealed partial class MainPage
         inlineVideoAudioPrep?.Dispose();
         inlineVideoAudioPrep=null;
         inlineAiBuilt=false;
+        inlineTopGrid=null;
+        inlineMediaGrid=null;
+        lastSettingsAiTopStacked=null;
+        lastSettingsAiMediaStacked=null;
         if(SettingsAIDetailsHost is not null)SettingsAIDetailsHost.Children.Clear();
     }
 
@@ -102,7 +107,7 @@ public sealed partial class MainPage
         AutomationProperties.SetAutomationId(downloadBtn,"AIModelDownloadOpen");
         var envBtn=new Button{Content=AppText.L("手元のファイルを使う","Use local files")};
         AutomationProperties.SetAutomationId(envBtn,"AIEnvironmentOpen");
-        var setupRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,Children={downloadBtn,envBtn}};
+        var setupRow=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8,Children={downloadBtn,envBtn}};
         inlineModelChoice=new ComboBox{Header=AppText.L("使用するモデル","Model to use"),HorizontalAlignment=HorizontalAlignment.Stretch};
         AutomationProperties.SetAutomationId(inlineModelChoice,"AIProfileChoice");
         inlineModelCaps=new TextBlock{TextWrapping=TextWrapping.Wrap,Style=(Style)Resources["MediaMetadataStyle"]};
@@ -194,15 +199,17 @@ public sealed partial class MainPage
             catch(Exception ex){inlineResourceResult.Text=AppText.L("保存できません: ","Could not save: ")+AppText.TranslateBackend(ex.Message);}
             finally{inlineSavingResource=false;inlineSaveResource.IsEnabled=true;inlineModeChoice.IsEnabled=true;inlineIdleChoice.IsEnabled=true;inlinePauseChoice.IsEnabled=true;}
         };
-        var releaseRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,Children={inlineReleaseBtn,inlineSaveResource}};
+        var releaseRow=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8,Children={inlineReleaseBtn,inlineSaveResource}};
         inlineResourceCard=MakeCard(AppText.L("メモリと速度設定","Memory & Speed Settings"),inlineModeChoice,inlineAutoTuneSummary,inlineIdleChoice,inlinePauseChoice,releaseRow,inlineReleaseResult,inlineResourceResult);
 
-        var topGrid=new Grid{ColumnSpacing=12};
-        topGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        topGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        inlineTopGrid=new Grid{ColumnSpacing=12,RowSpacing=12};
+        inlineTopGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        inlineTopGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        inlineTopGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        inlineTopGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         Grid.SetColumn(inlineModelCard,0);Grid.SetColumn(inlineResourceCard,1);
-        topGrid.Children.Add(inlineModelCard);topGrid.Children.Add(inlineResourceCard);
-        SettingsAIDetailsHost.Children.Add(topGrid);
+        inlineTopGrid.Children.Add(inlineModelCard);inlineTopGrid.Children.Add(inlineResourceCard);
+        SettingsAIDetailsHost.Children.Add(inlineTopGrid);
 
         // 2. Scope Card (OPEN by default, 2 columns)
         inlineScopePagesSummary=new TextBlock{TextWrapping=TextWrapping.Wrap,Style=(Style)Resources["MediaMetadataStyle"]};
@@ -250,7 +257,7 @@ public sealed partial class MainPage
 
         // 3. Skip Details Card (OPEN by default)
         inlineSkipSummaryText=new TextBlock{Text=AppText.L("確認中…","Checking…"),TextWrapping=TextWrapping.Wrap,Style=(Style)Resources["MediaMetadataStyle"]};
-        inlineSkipReasonFilter=new ComboBox{MinWidth=240};
+        inlineSkipReasonFilter=new ComboBox{MinWidth=200};
         AutomationProperties.SetAutomationId(inlineSkipReasonFilter,"AISkipReasonFilter");
         var refreshSkipBtn=new Button{Content=AppText.L("更新","Refresh")};
         AutomationProperties.SetAutomationId(refreshSkipBtn,"BtnRefreshSkipped");
@@ -260,7 +267,7 @@ public sealed partial class MainPage
         AutomationProperties.SetAutomationId(copySkipBtn,"BtnCopySkipped");
         var openAiLogBtn=new Button{Content=AppText.L("AIログを見る","View AI log")};
         AutomationProperties.SetAutomationId(openAiLogBtn,"BtnOpenAILog");
-        var skipToolbar=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,Children={inlineSkipReasonFilter,refreshSkipBtn,retrySkipBtn,copySkipBtn,openAiLogBtn}};
+        var skipToolbar=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8,Children={inlineSkipReasonFilter,refreshSkipBtn,retrySkipBtn,copySkipBtn,openAiLogBtn}};
         inlineSkipListBox=new TextBox
         {
             IsReadOnly=true,AcceptsReturn=true,TextWrapping=TextWrapping.NoWrap,Height=220,
@@ -370,26 +377,30 @@ public sealed partial class MainPage
             finally{UpdateInlineButtons();}
         };
 
-        var jobActions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=8,Children={inlineStartBtn,inlineCancelBtn,inlinePlanContBtn,inlineStartContBtn}};
+        var jobActions=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8,Children={inlineStartBtn,inlineCancelBtn,inlinePlanContBtn,inlineStartContBtn}};
         inlineAudioPrep=new AudioPreparationPanel(api.AudioContent,AudioIndexConditions,wrapInExpander:false);
         inlineVideoPrep=new VideoPreparationPanel(api.VideoContent,AudioIndexConditions,wrapInExpander:false);
         inlineVideoAudioPrep=new AudioPreparationPanel(api.VideoAudioContent,AudioIndexConditions,wrapInExpander:false);
-        var mediaGrid=new Grid{ColumnSpacing=10};
-        mediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        mediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        mediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        inlineMediaGrid=new Grid{ColumnSpacing=10,RowSpacing=10};
+        inlineMediaGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        inlineMediaGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        inlineMediaGrid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        inlineMediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        inlineMediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        inlineMediaGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         Grid.SetColumn(inlineAudioPrep.RootElement,0);
         Grid.SetColumn(inlineVideoPrep.RootElement,1);
         Grid.SetColumn(inlineVideoAudioPrep.RootElement,2);
-        mediaGrid.Children.Add(inlineAudioPrep.RootElement);
-        mediaGrid.Children.Add(inlineVideoPrep.RootElement);
-        mediaGrid.Children.Add(inlineVideoAudioPrep.RootElement);
+        inlineMediaGrid.Children.Add(inlineAudioPrep.RootElement);
+        inlineMediaGrid.Children.Add(inlineVideoPrep.RootElement);
+        inlineMediaGrid.Children.Add(inlineVideoAudioPrep.RootElement);
 
         inlineJobsCard=MakeCard(
             AppText.L("詳細ステータス・動画・音声の個別作成","Detailed Index Jobs & Video/Audio Prep"),
             inlineJobStatus,inlineScopePagesSummary,inlineScopeUnsavedNotice,inlineStatusDetailExpander,inlineContinuationText,
-            jobActions,inlineResumeCont,inlineResumeBooks,inlineResumeChunks,mediaGrid);
+            jobActions,inlineResumeCont,inlineResumeBooks,inlineResumeChunks,inlineMediaGrid);
         SettingsAIDetailsHost.Children.Add(inlineJobsCard);
+        UpdateSettingsLayout();
     }
 
     private async Task RefreshInlineAISettingsAsync()

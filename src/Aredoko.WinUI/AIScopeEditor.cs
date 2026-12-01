@@ -106,7 +106,7 @@ public sealed class AIScopeEditor : IDisposable
             VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
         AutomationProperties.SetAutomationId(rootViewport,"AIScopeRootsScroll");
         AutomationProperties.SetName(rootViewport,AppText.L("AI対象フォルダ一覧", "AI target folder list"));
-        var rootPager=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8};
+        var rootPager=new FlowWrapPanel {HorizontalSpacing=8,VerticalSpacing=8};
         rootPager.Children.Add(rootPrevious);rootPager.Children.Add(rootPage);rootPager.Children.Add(rootNext);
         var panel=new StackPanel {Spacing=12};
         var scopeNote=new TextBlock {Text=AppText.L("AI検索の対象範囲（文字検索には影響しません）", "AI search target scope (does not affect text search)"),TextWrapping=TextWrapping.Wrap};
@@ -120,6 +120,8 @@ public sealed class AIScopeEditor : IDisposable
         else
         {
             var twoCol=new Grid {ColumnSpacing=16,RowSpacing=8};
+            twoCol.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+            twoCol.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             twoCol.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
             twoCol.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
             var leftCol=new StackPanel {Spacing=8};
@@ -128,9 +130,19 @@ public sealed class AIScopeEditor : IDisposable
             foreach(var el in new UIElement[]{kind,bookPages,shelfMode,shelf})rightCol.Children.Add(el);
             Grid.SetColumn(leftCol,0);Grid.SetColumn(rightCol,1);
             twoCol.Children.Add(leftCol);twoCol.Children.Add(rightCol);
+            bool? twoColStacked=null;
+            twoCol.SizeChanged+=(_,args)=>{
+                if(args.NewSize.Width<=0)return;
+                var stacked=args.NewSize.Width<680;
+                if(stacked==twoColStacked)return;
+                twoColStacked=stacked;
+                twoCol.ColumnDefinitions[1].Width=stacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                Grid.SetRow(rightCol,stacked?1:0);
+                Grid.SetColumn(rightCol,stacked?0:1);
+            };
             panel.Children.Add(twoCol);
         }
-        var scopeActions=new StackPanel {Orientation=Orientation.Horizontal,Spacing=8};
+        var scopeActions=new FlowWrapPanel {HorizontalSpacing=8,VerticalSpacing=8};
         scopeActions.Children.Add(refresh);scopeActions.Children.Add(save);scopeActions.Children.Add(revert);
         panel.Children.Add(scopeActions);panel.Children.Add(feedback);
         var countPanel=new StackPanel {Spacing=4};

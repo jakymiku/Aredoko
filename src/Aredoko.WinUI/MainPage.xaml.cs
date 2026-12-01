@@ -65,7 +65,8 @@ public sealed partial class MainPage : Page
     private int lastScanAccessDeniedCount;
     private bool lastScanAccessDeniedTruncated;
     private List<(string RootPath, string RelativePath, bool IsDir)> lastScanAccessDeniedEntries=[];
-    private bool? lastAutoNavExpanded;
+    private bool? lastAutoNavExpanded, lastUnreadyStacked, lastStepsStacked, lastFolderListCompact;
+    private readonly List<(Grid Card, FrameworkElement Info, FrameworkElement Actions)> folderListCards = new();
     private string[] draftTags=[];
     private int lastTextSearchMode=0, lastAISearchMode=1;
     private string currentSettingsCategory="all";
@@ -2950,7 +2951,8 @@ public sealed partial class MainPage : Page
         // Inline details and long search labels change the usable width.
         // Keep the hero command bar grouped and wrap only the filter cluster.
         var queryWidth=SearchCategorySegment.DesiredSize.Width+220+SearchButton.DesiredSize.Width+(CancelSearchButton.Visibility==Visibility.Visible?CancelSearchButton.DesiredSize.Width+8:0)+32;
-        var filterWrap=LibraryLayout.ActualWidth<queryWidth+SearchFilterTools.DesiredSize.Width;
+        var filterNaturalW=SearchFilterTools.SingleLineDesiredWidth>0?SearchFilterTools.SingleLineDesiredWidth:SearchFilterTools.DesiredSize.Width;
+        var filterWrap=LibraryLayout.ActualWidth<queryWidth+filterNaturalW;
         Grid.SetRow(SearchFilterTools,filterWrap?1:0);Grid.SetColumn(SearchFilterTools,filterWrap?0:4);Grid.SetColumnSpan(SearchFilterTools,filterWrap?5:1);
         SearchFilterTools.Margin=filterWrap?new Thickness(0,8,0,0):new Thickness(0);
         // The star column clips HeadingTools.DesiredSize; its horizontal
@@ -2959,6 +2961,36 @@ public sealed partial class MainPage : Page
         var headerWrap=LibraryLayout.ActualWidth<headingWidth+HeaderCommands.DesiredSize.Width+LibraryHeader.ColumnSpacing;
         Grid.SetRow(HeaderCommands,headerWrap?1:0);Grid.SetColumn(HeaderCommands,headerWrap?0:1);Grid.SetColumnSpan(HeaderCommands,headerWrap?2:1);
         HeaderCommands.Margin=headerWrap?new Thickness(0,8,0,0):new Thickness(0);
+        if(SearchAIUnreadyGrid is not null&&SearchAIUnreadyText is not null&&SearchAIUnreadyActions is not null)
+        {
+            var unreadyStacked=LibraryLayout.ActualWidth<760;
+            if(unreadyStacked!=lastUnreadyStacked)
+            {
+                lastUnreadyStacked=unreadyStacked;
+                SearchAIUnreadyGrid.ColumnDefinitions[1].Width=unreadyStacked?new GridLength(0):GridLength.Auto;
+                Grid.SetColumnSpan(SearchAIUnreadyText,unreadyStacked?2:1);
+                Grid.SetRow(SearchAIUnreadyActions,unreadyStacked?1:0);
+                Grid.SetColumn(SearchAIUnreadyActions,unreadyStacked?0:1);
+                Grid.SetColumnSpan(SearchAIUnreadyActions,unreadyStacked?2:1);
+            }
+        }
+        if(GettingStartedStepsGrid is not null&&GettingStartedStepsGrid.Children.Count==3)
+        {
+            var stepsStacked=LibraryLayout.ActualWidth<600;
+            if(stepsStacked!=lastStepsStacked)
+            {
+                lastStepsStacked=stepsStacked;
+                for(var i=1;i<3;i++)GettingStartedStepsGrid.ColumnDefinitions[i].Width=stepsStacked?new GridLength(0):new GridLength(1,GridUnitType.Star);
+                for(var i=0;i<3;i++)
+                {
+                    if(GettingStartedStepsGrid.Children[i] is FrameworkElement step)
+                    {
+                        Grid.SetRow(step,stepsStacked?i:0);
+                        Grid.SetColumn(step,stepsStacked?0:i);
+                    }
+                }
+            }
+        }
     }
 
     private double ComputeFolderTileWidth()
@@ -2968,19 +3000,39 @@ public sealed partial class MainPage : Page
         return Math.Clamp(Math.Floor((avail - 28) / 2.0), 340, 424);
     }
 
+    private bool IsFolderListCompact()
+    {
+        var w=FolderHubView is {ActualWidth:>0}?FolderHubView.ActualWidth:LibraryLayout?.ActualWidth??1000;
+        return w<680;
+    }
+
+    private static void ApplyFolderListCardLayout(Grid card,FrameworkElement info,FrameworkElement actions,bool compact)
+    {
+        if(card.ColumnDefinitions.Count<3||card.RowDefinitions.Count<2)return;
+        card.ColumnDefinitions[2].Width=compact?new GridLength(0):GridLength.Auto;
+        Grid.SetRow(info,0);Grid.SetColumn(info,1);Grid.SetColumnSpan(info,compact?2:1);
+        Grid.SetRow(actions,compact?1:0);Grid.SetColumn(actions,compact?1:2);Grid.SetColumnSpan(actions,compact?2:1);
+    }
+
     private void FolderHub_SizeChanged(object sender,SizeChangedEventArgs args)=>UpdateFolderLayout();
     private void UpdateFolderLayout()
     {
-        if(FolderSelectionButtons is null||FolderAddScroll is null)return;
-        var narrow=LibraryLayout.ActualWidth<840;
-        for(var i=0;i<4;i++)FolderSelectionButtons.ColumnDefinitions[i].Width=i<2||!narrow?GridLength.Auto:new GridLength(0);
-        var buttons=new[]{SearchSelectedFoldersButton,EditSelectedFoldersButton,UnregisterSelectedFoldersButton,SearchAllFoldersButton};
-        for(var i=0;i<buttons.Length;i++){Grid.SetColumn(buttons[i],narrow?i%2:i);Grid.SetRow(buttons[i],narrow?i/2:0);}
+        if(FolderAddScroll is null)return;
         FolderAddScroll.MaxHeight=Math.Max(96,FolderHubView.ActualHeight-FolderHeader.ActualHeight-(FolderAIStatusBar?.ActualHeight??0)-FolderSelectionPanel.ActualHeight-124);
         if(folderTiles&&FolderList is not null)
         {
             var tileW=ComputeFolderTileWidth();
             foreach(var item in FolderList.Items.OfType<ListViewItem>())item.Width=tileW;
+        }
+        else if(!folderTiles)
+        {
+            var compact=IsFolderListCompact();
+            if(compact!=lastFolderListCompact)
+            {
+                lastFolderListCompact=compact;
+                foreach(var (card,info,actions) in folderListCards)
+                    ApplyFolderListCardLayout(card,info,actions,compact);
+            }
         }
     }
 
@@ -3354,6 +3406,7 @@ public sealed partial class MainPage : Page
                 FolderEmptyClearFiltersButton.Visibility=Visibility.Visible;
             }
             FolderList.Items.Clear();
+            folderListCards.Clear();
             FolderList.ItemsPanel=(ItemsPanelTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(folderTiles
                 ? "<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsWrapGrid Orientation=\"Horizontal\" CacheLength=\"3.0\"/></ItemsPanelTemplate>"
                 : "<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsStackPanel CacheLength=\"3.0\"/></ItemsPanelTemplate>");
@@ -3378,22 +3431,22 @@ public sealed partial class MainPage : Page
                 AutomationProperties.SetAutomationId(titleText,$"FolderTitle{row.Id}");
                 ToolTipService.SetToolTip(titleText,row.Path);
                 info.Children.Add(titleText);
-                var badgeRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=4};
+                var badgeRow=new FlowWrapPanel{HorizontalSpacing=4,VerticalSpacing=4};
                 var fullMetaText=$"{row.StatusLabel} · {row.ShelfLabel}"+(!row.Recursive?AppText.L(" · 直下のみ"," · Top level only"):"")+(row.FolderBooks?AppText.L(" · 一冊モード"," · Folder-as-book"):"")+(row.Exclusions.Count>0?AppText.L($" · 除外 {row.Exclusions.Count}件",$" · {row.Exclusions.Count} exclusions"):"");
                 AutomationProperties.SetAutomationId(badgeRow,$"FolderMeta{row.Id}");
                 AutomationProperties.SetName(badgeRow,fullMetaText);
-                badgeRow.Children.Add(CreateCardBadge(row.StatusLabel,140));
+                badgeRow.Children.Add(CreateCardBadge(row.StatusLabel,260));
                 if(!string.IsNullOrEmpty(row.DefaultShelf)||row.ShelfIds is {Count:>0})
-                    badgeRow.Children.Add(CreateCardBadge("📚 "+row.ShelfLabel,140));
-                if(!row.Recursive)badgeRow.Children.Add(CreateCardBadge(AppText.L("直下のみ","Top level only"),100));
-                if(row.FolderBooks)badgeRow.Children.Add(CreateCardBadge(AppText.L("一冊モード","Folder-as-book"),100));
-                if(row.Exclusions.Count>0)badgeRow.Children.Add(CreateCardBadge(AppText.L($"除外 {row.Exclusions.Count}件",$"{row.Exclusions.Count} excluded"),100));
+                    badgeRow.Children.Add(CreateCardBadge("📚 "+row.ShelfLabel,200));
+                if(!row.Recursive)badgeRow.Children.Add(CreateCardBadge(AppText.L("直下のみ","Top level only"),120));
+                if(row.FolderBooks)badgeRow.Children.Add(CreateCardBadge(AppText.L("一冊モード","Folder-as-book"),120));
+                if(row.Exclusions.Count>0)badgeRow.Children.Add(CreateCardBadge(AppText.L($"除外 {row.Exclusions.Count}件",$"{row.Exclusions.Count} excluded"),120));
                 ToolTipService.SetToolTip(badgeRow,fullMetaText);
                 info.Children.Add(badgeRow);
                 var pathText=new TextBlock {Text=row.Path,TextTrimming=TextTrimming.CharacterEllipsis,Style=(Style)Resources["MediaMetadataStyle"]};
                 info.Children.Add(pathText);
 
-                var actions=new StackPanel {Orientation=Orientation.Horizontal,Spacing=6,VerticalAlignment=VerticalAlignment.Center};
+                var actions=new FlowWrapPanel {HorizontalSpacing=6,VerticalSpacing=6,VerticalAlignment=VerticalAlignment.Center};
                 var actionPad=folderTiles?new Thickness(10,5,10,5):new Thickness(11,5,11,6);
                 var favoriteButton=new Button{Content=row.Favorite?"★":"☆",Padding=actionPad};
                 AutomationProperties.SetAutomationId(favoriteButton,$"FavoriteFolder{row.Id}");
@@ -3447,10 +3500,16 @@ public sealed partial class MainPage : Page
                 }
                 else
                 {
+                    card.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+                    card.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
                     card.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
                     card.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1,GridUnitType.Star)});
                     card.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
-                    card.Children.Add(check);Grid.SetColumn(info,1);card.Children.Add(info);Grid.SetColumn(actions,2);card.Children.Add(actions);
+                    card.Children.Add(check);card.Children.Add(info);card.Children.Add(actions);
+                    var compact=IsFolderListCompact();
+                    lastFolderListCompact=compact;
+                    ApplyFolderListCardLayout(card,info,actions,compact);
+                    folderListCards.Add((card,info,actions));
                 }
 
                 var item=new ListViewItem

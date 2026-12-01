@@ -1,4 +1,4 @@
-<Page x:Class="Aredoko_WinUI.MainPage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Loaded="Page_Loaded" SizeChanged="Page_SizeChanged" KeyboardAcceleratorPlacementMode="Hidden">
+<Page x:Class="Aredoko_WinUI.MainPage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:Aredoko_WinUI" Loaded="Page_Loaded" SizeChanged="Page_SizeChanged" KeyboardAcceleratorPlacementMode="Hidden">
  <Page.Resources>
   <ResourceDictionary>
    <ResourceDictionary.ThemeDictionaries>
@@ -401,7 +401,7 @@
     <TextBox x:Name="Query" Grid.Column="1" MinHeight="38" FontSize="14" VerticalAlignment="Center" VerticalContentAlignment="Center" PlaceholderText="名前・タグで検索（Ctrl+F）" ToolTipService.ToolTip="検索する言葉を入力（Ctrl+F）" MaxLength="300" TextChanged="Query_Changed" KeyDown="Query_KeyDown" TextCompositionStarted="Query_CompositionStarted" TextCompositionEnded="Query_CompositionEnded" AutomationProperties.Name="名前・タグ検索" AutomationProperties.AutomationId="TxtQuery"/>
     <Button Grid.Column="2" x:Name="SearchButton" MinHeight="38" Padding="14,6" VerticalAlignment="Center" Style="{StaticResource AccentButtonStyle}" Click="Search_Click" AutomationProperties.Name="検索" AutomationProperties.AutomationId="BtnSearch"><StackPanel Orientation="Horizontal" Spacing="6"><SymbolIcon Symbol="Find"/><TextBlock Text="検索"/></StackPanel></Button>
     <Button Grid.Column="3" x:Name="CancelSearchButton" MinHeight="38" Content="中止" VerticalAlignment="Center" Visibility="Collapsed" Click="CancelSearch_Click" AutomationProperties.Name="検索中止" AutomationProperties.AutomationId="BtnCancelSearch"/>
-    <StackPanel x:Name="SearchFilterTools" Grid.Column="4" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Left" VerticalAlignment="Center" SizeChanged="SearchToolbarPart_SizeChanged">
+    <local:FlowWrapPanel x:Name="SearchFilterTools" Grid.Column="4" HorizontalSpacing="6" VerticalSpacing="6" HorizontalAlignment="Left" VerticalAlignment="Center" SizeChanged="SearchToolbarPart_SizeChanged">
      <DropDownButton x:Name="KindFilterButton" Content="すべての種類" ToolTipService.ToolTip="表示するファイルの種類（複数選択可）" MinWidth="128" AutomationProperties.Name="種類" AutomationProperties.AutomationId="CmbKind">
       <DropDownButton.Flyout>
        <Flyout x:Name="KindFilterFlyout" Placement="Bottom">
@@ -420,7 +420,7 @@
      <ComboBox x:Name="SearchMode" SelectedIndex="0" SelectionChanged="SearchMode_Changed" MinWidth="172" AutomationProperties.Name="検索方法" AutomationProperties.AutomationId="CmbSearchMode"><ComboBoxItem Content="名前・タグ" AutomationProperties.AutomationId="ModeLiteral"/><ComboBoxItem Content="AIおまかせ" AutomationProperties.AutomationId="ModeSemantic"/><ComboBoxItem Content="見た目（AI）" AutomationProperties.AutomationId="ModeVisual"/><ComboBoxItem Content="言葉の意味（AI）" AutomationProperties.AutomationId="ModeText"/><ComboBoxItem Content="AIタグ候補（文字）" AutomationProperties.AutomationId="ModeTagCandidates"/><ComboBoxItem Content="ページ内の文字" AutomationProperties.AutomationId="ModePageText"/><ComboBoxItem Content="AIタグ候補（AI）" AutomationProperties.AutomationId="ModeTagSemantic"/><ComboBoxItem Content="音声・音楽（AI）" AutomationProperties.AutomationId="ModeAudioContent"/><ComboBoxItem Content="動画の映像（AI）" AutomationProperties.AutomationId="ModeVideoContent"/><ComboBoxItem Content="動画内の音（AI）" AutomationProperties.AutomationId="ModeVideoAudioContent"/></ComboBox>
      <Button x:Name="BrowseTagsButton" Content="# タグ絞り込み" Visibility="Collapsed" ToolTipService.ToolTip="一覧でよく使われるタグから絞り込む" AutomationProperties.Name="タグで絞り込む" AutomationProperties.AutomationId="BtnBrowseTags"/>
      <Button x:Name="ClearSearchConditionsButton" Content="条件解除" Visibility="Collapsed" VerticalAlignment="Center" ToolTipService.ToolTip="検索語・種類・検索方法・絞り込みをすべて解除" Click="ClearSearchConditions_Click" AutomationProperties.Name="検索条件を解除" AutomationProperties.AutomationId="BtnClearSearchConditions"/>
-    </StackPanel>
+    </local:FlowWrapPanel>
    </Grid>
    <Grid x:Name="SearchTools" Grid.Row="2" ColumnSpacing="16">
     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -429,11 +429,14 @@
      <InfoBar.ActionButton><Button x:Name="StartupUpdateAction" Content="中止" Click="StartupUpdateAction_Click" AutomationProperties.AutomationId="StartupUpdateAction"/></InfoBar.ActionButton>
     </InfoBar>
     <Border x:Name="SearchAIUnreadyBar" Grid.Row="0" Grid.ColumnSpan="2" Margin="0,4,0,0" Padding="10,6" CornerRadius="{ThemeResource ControlCornerRadius}" Background="{ThemeResource SubtleFillColorSecondaryBrush}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" Visibility="Collapsed" AutomationProperties.AutomationId="SearchAIUnreadyBar">
-     <Grid ColumnSpacing="8">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <TextBlock Text="⚠ AI検索はまだ準備されていません（名前・タグ検索はすぐ使えます）" VerticalAlignment="Center" TextWrapping="Wrap" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.AutomationId="TxtSearchAIUnready"/>
-      <Button x:Name="SearchAIUnreadySetupButton" Grid.Column="1" Content="✨ AIを準備する" Style="{StaticResource AccentButtonStyle}" Click="SearchAIUnreadySetup_Click" AutomationProperties.AutomationId="BtnSearchAIUnreadySetup"/>
-      <Button x:Name="SearchAIUnreadyTextButton" Grid.Column="2" Content="文字検索に戻る" Click="EmptyLiteralSearch_Click" AutomationProperties.AutomationId="BtnSearchAIUnreadyText"/>
+     <Grid x:Name="SearchAIUnreadyGrid" ColumnSpacing="8" RowSpacing="6">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="SearchAIUnreadyText" Grid.Row="0" Grid.Column="0" Text="⚠ AI検索はまだ準備されていません（名前・タグ検索はすぐ使えます）" VerticalAlignment="Center" TextWrapping="Wrap" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.AutomationId="TxtSearchAIUnready"/>
+      <local:FlowWrapPanel x:Name="SearchAIUnreadyActions" Grid.Row="0" Grid.Column="1" HorizontalSpacing="8" VerticalSpacing="6" VerticalAlignment="Center">
+       <Button x:Name="SearchAIUnreadySetupButton" Content="✨ AIを準備する" Style="{StaticResource AccentButtonStyle}" Click="SearchAIUnreadySetup_Click" AutomationProperties.AutomationId="BtnSearchAIUnreadySetup"/>
+       <Button x:Name="SearchAIUnreadyTextButton" Content="文字検索に戻る" Click="EmptyLiteralSearch_Click" AutomationProperties.AutomationId="BtnSearchAIUnreadyText"/>
+      </local:FlowWrapPanel>
      </Grid>
     </Border>
     <Grid x:Name="ActiveSearchScopeBar" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,4,0,0" Visibility="Collapsed">
@@ -504,29 +507,30 @@
       <Button x:Name="EmptyResetConditionsButton" Content="条件をすべて解除" Visibility="Collapsed" HorizontalAlignment="Center" Click="ClearSearchConditions_Click" AutomationProperties.AutomationId="EmptyResetConditions"/>
       <Button x:Name="EmptyOpenFoldersButton" Content="📁 登録フォルダを開く" Visibility="Collapsed" HorizontalAlignment="Center" Click="EmptyOpenFolders_Click" AutomationProperties.AutomationId="BtnEmptyOpenFolders"/>
      </StackPanel>
-     <Border x:Name="SelectionTools" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="12,0,12,16" Padding="14,6" CornerRadius="20" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}" BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" BorderThickness="1.5" Canvas.ZIndex="10" Translation="0,0,16" Visibility="Collapsed" AutomationProperties.AutomationId="SelectionTools">
+     <Border x:Name="SelectionTools" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="12,0,12,16" Padding="14,6" CornerRadius="16" Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}" BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" BorderThickness="1.5" Canvas.ZIndex="10" Translation="0,0,16" Visibility="Collapsed" AutomationProperties.AutomationId="SelectionTools">
       <Border.Shadow><ThemeShadow/></Border.Shadow>
-      <Grid ColumnSpacing="6">
-       <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <local:FlowWrapPanel HorizontalSpacing="6" VerticalSpacing="6">
        <TextBlock x:Name="SelectionCountText" VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,0,4,0" AutomationProperties.AutomationId="SelectionCountText"/>
-       <Button x:Name="SelectionDirectFavoriteButton" Grid.Column="1" Content="★ お気に入り" Padding="10,4" Click="SelectionFavoriteAdd_Click" AutomationProperties.Name="選択した作品をお気に入りに追加" AutomationProperties.AutomationId="SelectionDirectFavorite"/>
-       <Button x:Name="SelectionDirectShelfButton" Grid.Column="2" Content="📚 棚に追加…" Padding="10,4" Click="SelectionShelfAdd_Click" AutomationProperties.Name="選択した作品を棚に追加" AutomationProperties.AutomationId="SelectionDirectShelf"/>
-       <Button x:Name="SelectionBulkActions" Grid.Column="3" Content="その他 ▾" Padding="10,4" Click="FooterBulkActions_Click" Visibility="Collapsed" AutomationProperties.Name="まとめて整理" AutomationProperties.AutomationId="SelectionBulkActions"/>
-       <Button x:Name="ClearSelectionButton" Grid.Column="4" Content="解除" Padding="10,4" Click="ClearLibrarySelection_Click" AutomationProperties.Name="選択を解除" AutomationProperties.AutomationId="ClearLibrarySelection"/>
-       <Button x:Name="CancelSelectionPreparation" Grid.Column="5" Content="中止" Padding="10,4" Click="CancelSelectionPreparation_Click" Visibility="Collapsed" AutomationProperties.Name="選択の準備を中止" AutomationProperties.AutomationId="CancelSelectionPreparation"/>
-       <TextBlock x:Name="SelectionInlineStatus" Grid.Column="6" Visibility="Collapsed" VerticalAlignment="Center" MaxWidth="260" TextTrimming="CharacterEllipsis" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.AutomationId="SelectionInlineStatus" AutomationProperties.LiveSetting="Polite"/>
-      </Grid>
+       <Button x:Name="SelectionDirectFavoriteButton" Content="★ お気に入り" Padding="10,4" Click="SelectionFavoriteAdd_Click" AutomationProperties.Name="選択した作品をお気に入りに追加" AutomationProperties.AutomationId="SelectionDirectFavorite"/>
+       <Button x:Name="SelectionDirectShelfButton" Content="📚 棚に追加…" Padding="10,4" Click="SelectionShelfAdd_Click" AutomationProperties.Name="選択した作品を棚に追加" AutomationProperties.AutomationId="SelectionDirectShelf"/>
+       <Button x:Name="SelectionBulkActions" Content="その他 ▾" Padding="10,4" Click="FooterBulkActions_Click" Visibility="Collapsed" AutomationProperties.Name="まとめて整理" AutomationProperties.AutomationId="SelectionBulkActions"/>
+       <Button x:Name="ClearSelectionButton" Content="解除" Padding="10,4" Click="ClearLibrarySelection_Click" AutomationProperties.Name="選択を解除" AutomationProperties.AutomationId="ClearLibrarySelection"/>
+       <Button x:Name="CancelSelectionPreparation" Content="中止" Padding="10,4" Click="CancelSelectionPreparation_Click" Visibility="Collapsed" AutomationProperties.Name="選択の準備を中止" AutomationProperties.AutomationId="CancelSelectionPreparation"/>
+       <TextBlock x:Name="SelectionInlineStatus" Visibility="Collapsed" VerticalAlignment="Center" MaxWidth="260" TextTrimming="CharacterEllipsis" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.AutomationId="SelectionInlineStatus" AutomationProperties.LiveSetting="Polite"/>
+      </local:FlowWrapPanel>
      </Border>
      <ScrollViewer x:Name="GettingStarted" Grid.Row="1" Visibility="Collapsed" MaxWidth="660" HorizontalAlignment="Center" VerticalAlignment="Top" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" AutomationProperties.AutomationId="GettingStarted">
       <StackPanel Margin="24,12,24,16" Spacing="12">
-       <StackPanel Orientation="Horizontal" Spacing="12">
+       <Grid ColumnSpacing="12">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Image Source="ms-appx:///Assets/Visual/aredoko_mascot_greeting_512.png" Width="80" Height="80" Stretch="Uniform" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"/>
-        <StackPanel VerticalAlignment="Center" Spacing="2">
+        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
          <TextBlock Text="どのフォルダを探しますか？" Style="{StaticResource TitleTextBlockStyle}" TextWrapping="Wrap"/>
          <TextBlock x:Name="GettingStartedSummaryText" Text="フォルダを追加するだけで、作品の名前やタグをすぐに探せます。" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="GettingStartedSummaryText"/>
         </StackPanel>
-       </StackPanel>
-       <Grid ColumnSpacing="8">
+       </Grid>
+       <Grid x:Name="GettingStartedStepsGrid" ColumnSpacing="8" RowSpacing="8">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Border Grid.Column="0" Style="{StaticResource AredokoSurfaceStyle}"><StackPanel Spacing="4">
          <TextBlock Text="① フォルダを追加" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -541,19 +545,19 @@
          <TextBlock x:Name="GettingStartedStep3Text" Text="見た目・意味・音で検索" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="GettingStartedStep3Text"/>
         </StackPanel></Border>
        </Grid>
-       <StackPanel Orientation="Horizontal" Spacing="8">
+       <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
         <Button x:Name="GettingStartedFolders" Content="フォルダを追加" Style="{StaticResource AccentButtonStyle}" Click="GettingStartedFolders_Click" AutomationProperties.AutomationId="GettingStartedFolders"/>
         <Button x:Name="GettingStartedAI" Content="AIを準備（任意）" Click="GettingStartedAIPlan_Click" AutomationProperties.AutomationId="GettingStartedAI"/>
         <Button x:Name="GettingStartedHelp" Content="使い方" Click="GettingStartedHelp_Click" AutomationProperties.AutomationId="GettingStartedGuide"/>
         <Button x:Name="GettingStartedDismiss" Content="閉じる" Click="GettingStartedDismiss_Click" AutomationProperties.AutomationId="GettingStartedDismiss"/>
-       </StackPanel>
+       </local:FlowWrapPanel>
        <TextBlock Text="🔒 元のファイルやフォルダは一切変更・移動しません" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap"/>
       </StackPanel>
      </ScrollViewer>
     </Grid>
     <Grid x:Name="ShelfHubView" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed" RowSpacing="12">
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-     <StackPanel Orientation="Horizontal" Spacing="8">
+     <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
       <Button Content="棚を作成" Style="{StaticResource AccentButtonStyle}" Click="CreateShelf_Click" AutomationProperties.AutomationId="BtnCreateShelf"/>
       <Button x:Name="OpenMultipleShelvesButton" Content="複数選択して開く…" IsEnabled="False" Click="OpenMultipleShelves_Click" AutomationProperties.AutomationId="BtnOpenMultipleShelves"/>
       <Button Content="更新" Click="RefreshShelves_Click" AutomationProperties.AutomationId="BtnRefreshShelves"/>
@@ -566,7 +570,7 @@
        </Border>
        <Button Content="サイズ" Click="ShelfSize_Click" AutomationProperties.Name="表示サイズ" AutomationProperties.AutomationId="BtnShelfSize"/>
       </StackPanel>
-     </StackPanel>
+     </local:FlowWrapPanel>
      <TextBlock x:Name="ShelfHubStatus" Grid.Row="1" Visibility="Collapsed" TextWrapping="Wrap" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.LiveSetting="Polite"/>
      <ListView x:Name="ShelfList" SizeChanged="ShelfList_SizeChanged" PointerWheelChanged="Library_PointerWheelChanged" ItemTemplate="{StaticResource MediaContainerTemplate}" ItemContainerStyle="{StaticResource MediaItemCardStyle}" Grid.Row="2" SelectionMode="None" IsItemClickEnabled="True" ItemClick="ShelfList_ItemClick" ContainerContentChanging="ShelfList_ContainerContentChanging" HorizontalContentAlignment="Stretch" AutomationProperties.Name="棚一覧" AutomationProperties.AutomationId="ShelfList"/>
      <Border x:Name="ShelfEmptyState" Grid.Row="2" Visibility="Collapsed" Style="{StaticResource AredokoSurfaceStyle}" Padding="32,28" Margin="24" MaxWidth="480" HorizontalAlignment="Center" VerticalAlignment="Center">
@@ -590,7 +594,7 @@
        <ComboBoxItem Content="解除済み" AutomationProperties.AutomationId="FolderStateInactive"/>
        <ComboBoxItem Content="お気に入り" AutomationProperties.AutomationId="FolderStateFavorite"/>
       </ComboBox>
-      <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="8">
+      <local:FlowWrapPanel Grid.Row="1" Grid.ColumnSpan="2" HorizontalSpacing="8" VerticalSpacing="8">
        <Border CornerRadius="{ThemeResource ControlCornerRadius}" BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}" BorderThickness="1" Padding="2">
         <StackPanel Orientation="Horizontal" Spacing="2">
          <Button x:Name="FolderLayoutButton" MinWidth="32" Padding="8,5" Click="FolderLayoutList_Click" ToolTipService.ToolTip="リスト表示" AutomationProperties.Name="リスト表示" AutomationProperties.AutomationId="BtnFolderLayout"><FontIcon Glyph="&#xE8FD;" FontSize="14"/></Button>
@@ -607,20 +611,20 @@
          <MenuFlyoutItem Text="すべての選択を解除" Click="ClearAllFolderSelections_Click" AutomationProperties.AutomationId="ClearAllFolderSelections"/>
         </MenuFlyout></Button.Flyout>
        </Button>
-      </StackPanel>
+      </local:FlowWrapPanel>
      </Grid>
      <Border x:Name="FolderAIStatusBar" Grid.Row="1" MaxWidth="880" HorizontalAlignment="Stretch" Style="{StaticResource AredokoSurfaceStyle}" Padding="12,8" AutomationProperties.AutomationId="FolderAIStatusBar">
-      <Grid ColumnSpacing="10" RowSpacing="6">
-       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-       <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+      <StackPanel Spacing="8">
+       <StackPanel Spacing="2">
         <TextBlock x:Name="FolderAIStatusText" Text="AI検索データ: 確認中…" TextWrapping="Wrap" Style="{StaticResource BodyStrongTextBlockStyle}" AutomationProperties.AutomationId="TxtFolderAIStatus"/>
         <TextBlock x:Name="FolderAIStatusDetail" Visibility="Collapsed" TextWrapping="Wrap" Style="{StaticResource MediaMetadataStyle}" AutomationProperties.AutomationId="TxtFolderAIStatusDetail"/>
        </StackPanel>
-       <Button x:Name="FolderAIBuildButton" Grid.Column="1" VerticalAlignment="Center" Content="✨ AI検索データを作成" Visibility="Collapsed" Click="FolderAIBuild_Click" AutomationProperties.AutomationId="BtnFolderAIBuild"/>
-       <Button x:Name="FolderAISettingsButton" Grid.Column="2" VerticalAlignment="Center" Content="⚙ 設定 → AI" Click="FolderAISettings_Click" ToolTipService.ToolTip="AI検索の設定を開く" AutomationProperties.Name="設定のAI検索を開く" AutomationProperties.AutomationId="BtnFolderAISettings"/>
-       <ProgressBar x:Name="FolderAIProgressBar" Grid.Row="1" Grid.ColumnSpan="3" Minimum="0" Maximum="100" Visibility="Collapsed" AutomationProperties.AutomationId="FolderAIProgressBar"/>
-      </Grid>
+       <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
+        <Button x:Name="FolderAIBuildButton" Content="✨ AI検索データを作成" Visibility="Collapsed" Click="FolderAIBuild_Click" AutomationProperties.AutomationId="BtnFolderAIBuild"/>
+        <Button x:Name="FolderAISettingsButton" Content="⚙ 設定 → AI" Click="FolderAISettings_Click" ToolTipService.ToolTip="AI検索の設定を開く" AutomationProperties.Name="設定のAI検索を開く" AutomationProperties.AutomationId="BtnFolderAISettings"/>
+       </local:FlowWrapPanel>
+       <ProgressBar x:Name="FolderAIProgressBar" Minimum="0" Maximum="100" Visibility="Collapsed" AutomationProperties.AutomationId="FolderAIProgressBar"/>
+      </StackPanel>
      </Border>
      <Border x:Name="FolderAddPanel" Grid.Row="2" MaxWidth="880" HorizontalAlignment="Stretch" Visibility="Collapsed" Style="{StaticResource AredokoSurfaceStyle}">
       <ContentControl x:Name="FolderRegistrationEditor" HorizontalContentAlignment="Stretch"><Grid RowSpacing="8">
@@ -654,14 +658,12 @@
      <Border x:Name="FolderSelectionPanel" Grid.Row="3" MaxWidth="880" HorizontalAlignment="Stretch" Visibility="Collapsed" Style="{StaticResource AredokoSurfaceStyle}">
       <StackPanel Spacing="8">
        <TextBlock x:Name="FolderSelectionSummary" TextWrapping="Wrap" AutomationProperties.AutomationId="TxtFolderSelectionSummary"/>
-       <Grid x:Name="FolderSelectionButtons" ColumnSpacing="8" RowSpacing="8">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-       <Button x:Name="SearchSelectedFoldersButton" Grid.Column="0" Content="🔍 このフォルダで検索" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" Click="SearchSelectedFolders_Click" AutomationProperties.AutomationId="BtnSearchSelectedFolders"/>
-       <Button x:Name="EditSelectedFoldersButton" Grid.Column="1" Content="設定" IsEnabled="False" Click="EditSelectedFolders_Click" AutomationProperties.AutomationId="BtnEditSelectedFolders"/>
-       <Button x:Name="UnregisterSelectedFoldersButton" Grid.Column="2" Content="登録を解除…" IsEnabled="False" Click="UnregisterSelectedFolders_Click" AutomationProperties.AutomationId="BtnUnregisterSelectedFolders"/>
-       <Button x:Name="SearchAllFoldersButton" Grid.Column="3" Margin="16,0,0,0" Content="すべて検索" Click="ResetAllFolders_Click" AutomationProperties.AutomationId="BtnSearchAllFolders"/>
-       </Grid>
+       <local:FlowWrapPanel x:Name="FolderSelectionButtons" HorizontalSpacing="8" VerticalSpacing="8">
+       <Button x:Name="SearchSelectedFoldersButton" Content="🔍 このフォルダで検索" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" Click="SearchSelectedFolders_Click" AutomationProperties.AutomationId="BtnSearchSelectedFolders"/>
+       <Button x:Name="EditSelectedFoldersButton" Content="設定" IsEnabled="False" Click="EditSelectedFolders_Click" AutomationProperties.AutomationId="BtnEditSelectedFolders"/>
+       <Button x:Name="UnregisterSelectedFoldersButton" Content="登録を解除…" IsEnabled="False" Click="UnregisterSelectedFolders_Click" AutomationProperties.AutomationId="BtnUnregisterSelectedFolders"/>
+       <Button x:Name="SearchAllFoldersButton" Content="すべて検索" Click="ResetAllFolders_Click" AutomationProperties.AutomationId="BtnSearchAllFolders"/>
+       </local:FlowWrapPanel>
       </StackPanel>
      </Border>
      <Grid Grid.Row="4" MaxWidth="880" HorizontalAlignment="Stretch">
@@ -679,7 +681,7 @@
       </Border>
      </Grid>
     </Grid>
-    <Grid x:Name="SettingsHubView" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed" Margin="0,0,12,0" RowSpacing="12" AutomationProperties.AutomationId="SettingsDialog" AutomationProperties.Name="設定">
+    <Grid x:Name="SettingsHubView" SizeChanged="SettingsHubView_SizeChanged" Grid.Row="1" Grid.RowSpan="3" Visibility="Collapsed" Margin="0,0,12,0" RowSpacing="12" AutomationProperties.AutomationId="SettingsDialog" AutomationProperties.Name="設定">
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
      <Grid Padding="0,0,12,0">
       <Grid ColumnSpacing="12" MaxWidth="1040" HorizontalAlignment="Stretch">
@@ -707,7 +709,8 @@
         <TextBlock Text="AI検索の準備状況" Style="{StaticResource SubtitleTextBlockStyle}"/>
         <Border Style="{StaticResource AredokoSurfaceStyle}">
          <StackPanel Spacing="12">
-          <Grid ColumnSpacing="8">
+          <Grid x:Name="SettingsAIStepGrid" ColumnSpacing="8" RowSpacing="8">
+           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
            <Border Grid.Column="0" Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="10,8">
             <StackPanel Spacing="2">
@@ -740,23 +743,23 @@
            <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
             <TextBlock x:Name="SettingsAINextHint" Text="AIを使わなくても名前・タグで検索できます。" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap"/>
             <ProgressBar x:Name="SettingsAIBuildProgressBar" Minimum="0" Maximum="100" Visibility="Collapsed" AutomationProperties.AutomationId="SettingsAIBuildProgressBar"/>
-            <StackPanel Orientation="Horizontal" Spacing="8">
+            <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
              <Button x:Name="SettingsAIBuildButton" Content="✨ AI検索データを作成" Style="{StaticResource AccentButtonStyle}" Visibility="Collapsed" Click="SettingsAIBuild_Click" AutomationProperties.AutomationId="BtnSettingsAIBuild"/>
              <Button x:Name="SettingsAICancelButton" Content="中止" Visibility="Collapsed" Click="SettingsAICancel_Click" AutomationProperties.AutomationId="BtnSettingsAICancel"/>
              <Button x:Name="SettingsAISkipViewButton" Content="⚠ スキップ詳細を見る" Visibility="Collapsed" Click="SettingsAISkipView_Click" AutomationProperties.AutomationId="BtnSettingsAISkipView"/>
              <Button x:Name="SettingsAISkipRetryButton" Content="↻ スキップ分を再試行" Visibility="Collapsed" Click="SettingsAISkipRetry_Click" AutomationProperties.AutomationId="BtnSettingsAISkipRetry"/>
              <Button x:Name="SettingsAIIndexButton" Content="AI検索を設定" Style="{StaticResource AccentButtonStyle}" Click="SettingsAIIndex_Click" AutomationProperties.AutomationId="BtnAIIndex"/>
              <Button x:Name="SettingsAIOpenFoldersButton" Content="📁 登録フォルダを開く" Click="SettingsOpenFolders_Click" AutomationProperties.AutomationId="BtnSettingsAIOpenFolders"/>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" Spacing="8">
+            </local:FlowWrapPanel>
+            <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
              <Button x:Name="SettingsAIMediaPrepButton" Content="🎬 動画・音声のAIデータ" Click="SettingsAIMediaPrep_Click" AutomationProperties.AutomationId="BtnAIMediaPrep"/>
              <Button x:Name="SettingsAIDownloadTaggerButton" Content="🏷 タグ付けモデルを取得" Click="SettingsAIDownloadTagger_Click" AutomationProperties.AutomationId="BtnAIDownloadTagger"/>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" Spacing="8">
+            </local:FlowWrapPanel>
+            <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
              <TextBlock x:Name="SettingsAISetupRowLabel" Text="初回セットアップ・再構成：" Style="{StaticResource MediaMetadataStyle}" VerticalAlignment="Center"/>
              <Button x:Name="SettingsAIEnvironmentButton" Content="AIの自動セットアップ" Click="SettingsAIEnvironment_Click" AutomationProperties.AutomationId="BtnAIEnvironment"/>
              <Button x:Name="SettingsAISetupPlanButton" Content="✨ 用途からAI準備を選ぶ" Click="SettingsAISetupPlan_Click" AutomationProperties.AutomationId="BtnAISetupPlan"/>
-            </StackPanel>
+            </local:FlowWrapPanel>
            </StackPanel>
           </Grid>
           <CheckBox x:Name="SettingsVerifyAIRuntimeCheck" IsEnabled="False" Content="起動時にAI環境の整合性を確認する" ToolTipService.ToolTip="破損による起動エラーを防ぐため起動時に確認します" Checked="SettingsInstantPreference_Changed" Unchecked="SettingsInstantPreference_Changed" AutomationProperties.Name="起動時にAI環境の確認を行う" AutomationProperties.AutomationId="ChkVerifyAIRuntime"/>
@@ -771,7 +774,8 @@
         <Border Style="{StaticResource AredokoSurfaceStyle}">
          <StackPanel Spacing="8">
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowLanguage" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="言語 / Language" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -785,7 +789,8 @@
            </Grid>
           </Border>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowTheme" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="テーマ" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -799,7 +804,8 @@
            </Grid>
           </Border>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowWheel" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="マウスホイール（画像・本）" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -812,7 +818,8 @@
            </Grid>
           </Border>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowDoubleClick" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="ダブルクリック時の動作" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -822,7 +829,8 @@
            </Grid>
           </Border>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowClickDetails" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="作品クリック時の詳細表示" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -832,7 +840,8 @@
            </Grid>
           </Border>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowGuide" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="はじめ方・使い方ガイド" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -848,7 +857,8 @@
         <TextBlock Text="ライブラリと整理" Style="{StaticResource SubtitleTextBlockStyle}"/>
         <Border Style="{StaticResource AredokoSurfaceStyle}">
          <StackPanel Spacing="10">
-          <Grid ColumnSpacing="8">
+          <Grid x:Name="SettingsLibraryTilesGrid" ColumnSpacing="8" RowSpacing="8">
+           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
            <Button x:Name="SettingsOpenFoldersButton" Grid.Column="0" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Left" VerticalContentAlignment="Top" Padding="12,10" Click="SettingsOpenFolders_Click" AutomationProperties.Name="登録フォルダ" AutomationProperties.AutomationId="BtnSettingsOpenFolders">
             <StackPanel Spacing="2">
@@ -870,7 +880,8 @@
            </Button>
           </Grid>
           <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="6" Padding="14,10">
-           <Grid ColumnSpacing="12">
+           <Grid x:Name="SettingsRowClearHistory" ColumnSpacing="12" RowSpacing="8">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel Spacing="2" VerticalAlignment="Center">
              <TextBlock Text="閲覧履歴" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -885,7 +896,8 @@
        <StackPanel x:Name="SettingsSectionMaintenance" Spacing="8">
         <TextBlock Text="バックアップと診断" Style="{StaticResource SubtitleTextBlockStyle}"/>
         <Border Style="{StaticResource AredokoSurfaceStyle}">
-         <Grid ColumnSpacing="8">
+         <Grid x:Name="SettingsMaintenanceTilesGrid" ColumnSpacing="8" RowSpacing="8">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <Button x:Name="SettingsBackupButton" Grid.Column="0" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Left" VerticalContentAlignment="Top" Padding="12,10" Click="SettingsBackup_Click" AutomationProperties.Name="バックアップと復元" AutomationProperties.AutomationId="BtnBackupGuide">
            <StackPanel Spacing="2">
@@ -911,7 +923,7 @@
          <StackPanel Spacing="10">
           <TextBlock Text="ログの表示と容量管理" Style="{StaticResource BodyStrongTextBlockStyle}"/>
           <TextBlock x:Name="SettingsLogUsageText" Text="ログ使用量を確認しています…" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="TxtLogUsage"/>
-          <StackPanel Orientation="Horizontal" Spacing="8">
+          <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
            <ComboBox x:Name="SettingsMaxLogSizeCombo" Header="ログファイルの最大容量" MinWidth="180" SelectionChanged="SettingsMaxLogSize_Changed" AutomationProperties.AutomationId="SettingsMaxLogSize">
             <ComboBoxItem Content="10 MB" Tag="10"/>
             <ComboBoxItem Content="25 MB" Tag="25"/>
@@ -922,12 +934,12 @@
            </ComboBox>
            <Button x:Name="SettingsPruneLogsButton" Content="古いログを整理" VerticalAlignment="Bottom" Click="SettingsPruneLogs_Click" AutomationProperties.AutomationId="BtnPruneLogs"/>
            <Button x:Name="SettingsOpenLogFolderButton" Content="ログフォルダを開く" VerticalAlignment="Bottom" Click="SettingsOpenLogFolder_Click" AutomationProperties.AutomationId="BtnOpenLogFolder"/>
-          </StackPanel>
-          <StackPanel Orientation="Horizontal" Spacing="8">
-           <ComboBox x:Name="SettingsLogFileCombo" Header="表示するログ" MinWidth="280" SelectionChanged="SettingsLogFile_Changed" AutomationProperties.AutomationId="SettingsLogFile"/>
+          </local:FlowWrapPanel>
+          <local:FlowWrapPanel HorizontalSpacing="8" VerticalSpacing="8">
+           <ComboBox x:Name="SettingsLogFileCombo" Header="表示するログ" MinWidth="220" SelectionChanged="SettingsLogFile_Changed" AutomationProperties.AutomationId="SettingsLogFile"/>
            <Button x:Name="SettingsReloadLogButton" Content="再読込" VerticalAlignment="Bottom" Click="SettingsReloadLog_Click" AutomationProperties.AutomationId="BtnReloadLog"/>
            <Button x:Name="SettingsCopyLogButton" Content="マスクしてコピー" VerticalAlignment="Bottom" Click="SettingsCopyLog_Click" AutomationProperties.AutomationId="BtnCopyLog"/>
-          </StackPanel>
+          </local:FlowWrapPanel>
           <TextBlock x:Name="SettingsLogStatusText" Text="" Style="{StaticResource MediaMetadataStyle}" TextWrapping="Wrap" AutomationProperties.AutomationId="TxtLogStatus"/>
           <TextBox x:Name="SettingsLogContentBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" Height="320" FontFamily="Consolas, Cascadia Code, monospace" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.AutomationId="TxtLogViewer"/>
          </StackPanel>
