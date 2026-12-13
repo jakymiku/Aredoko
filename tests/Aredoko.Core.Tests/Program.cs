@@ -48,6 +48,14 @@ Check(row.Location=="本/夜.cbz"&&row.Availability=="missing","location contrac
 Check(!EditorState.IsDirty(state,state),"selection starts clean");
 Check(EditorState.IsDirty(state,state with {Favorite=false}),"favorite marks dirty");
 Check((state with {Tags=new string('a',61)}).Validate()!=null,"tag boundary");
+var lastSaved=state with { Tags="雨", ShelfIds=new long[]{2,4} };
+var invalidDraft=lastSaved with { Tags="雨, "+new string('a',61) };
+Check(invalidDraft.Validate()!=null&&lastSaved.PendingChanges(invalidDraft,"")==PendingEdit.UnsavedDraft,"rejected tag remains pending after the input box is cleared");
+Check(lastSaved.PendingChanges(lastSaved with { Tags="雨, 虹" },"次のタグ")==PendingEdit.UnsavedDraft,"new typing cannot mask an earlier unsaved tag");
+Check(lastSaved.PendingChanges(lastSaved with { ShelfIds=new long[]{4} },"")==PendingEdit.UnsavedDraft,"failed shelf change needs a discard decision");
+Check(lastSaved.PendingChanges(lastSaved with { Reviewed=true },"")==PendingEdit.UnsavedDraft,"failed review change needs a discard decision");
+Check(lastSaved.PendingChanges(lastSaved,"虹")==PendingEdit.TagInput,"typing alone stays distinct from failed save");
+Check(lastSaved.PendingChanges(lastSaved with { ShelfIds=new long[]{4,2} },"  ")==PendingEdit.None,"restoring last saved state needs no discard prompt");
 var requests=new RequestVersion();var old=requests.Next();var latest=requests.Next();
 Check(!requests.IsCurrent(old)&&requests.IsCurrent(latest),"stale search rejected");
 

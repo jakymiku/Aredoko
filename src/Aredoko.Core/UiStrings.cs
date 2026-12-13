@@ -196,6 +196,7 @@ internal static class UiStrings
         ["まだ作品がありません"] = "No items yet",
         ["AIを準備"] = "Set Up AI",
         ["名前・タグで探す"] = "Search Names & Tags",
+        ["検索語を変更"] = "Edit search text",
         ["条件をすべて解除"] = "Clear All Filters",
         ["📁 登録フォルダを開く"] = "📁 Open Folders",
         ["★ お気に入り"] = "★ Favorite",

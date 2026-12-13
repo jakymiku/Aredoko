@@ -114,7 +114,7 @@ public sealed partial class MainPage
                 Count.Text=AppText.L($"{result.Total:N0} 件", $"{result.Total:N0} item(s)");
                 var slotTotal=virtualTotal<=MaxVirtualSlots?virtualTotal:rows.Count;
                 UpdateBrowseFooter(FormatLoadedPageRange(browseStart,slotTotal,virtualTotal),browseStart>0,browseStart+slotTotal<virtualTotal);
-                Empty.Visibility=virtualTotal==0?Visibility.Visible:Visibility.Collapsed;
+                UpdateEmptyResultActions();
                 if(!keepCards)RenderRows();
                 else
                 {
@@ -211,7 +211,7 @@ public sealed partial class MainPage
         UpdateSearchMethod();
         UpdateActiveSearchScopeBar();
         UpdateFavoriteRootList();
-        EmptyAIRecovery.Visibility = EmptyResetConditionsButton.Visibility = EmptyOpenFoldersButton.Visibility = Visibility.Collapsed;
+        EmptyAIRecovery.Visibility = EmptySearchActions.Visibility = EmptyOpenFoldersButton.Visibility = Visibility.Collapsed;
         GettingStarted.Visibility = Visibility.Collapsed;
         Empty.Visibility = Visibility.Collapsed;
         Count.Text = AppText.L($"{resultSession.Total:N0} 件", $"{resultSession.Total:N0} items");

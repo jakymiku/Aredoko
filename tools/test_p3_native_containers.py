@@ -49,6 +49,7 @@ def main():
     parser.add_argument('--empty-ai-recovery',action='store_true',help='UIA-only direct AI setup and literal-search recovery on generated images')
     parser.add_argument('--setup-choice-layout',action='store_true',help='Combine contextual feedback with explained purpose choices; no acquisition or inference')
     parser.add_argument('--empty-guidance-only',action='store_true',help='UIA-only literal/AI-unavailable feedback and browse menu cleanup on navigation')
+    parser.add_argument('--edit-recovery-only',action='store_true',help='UIA-only rejected edits, history and removal of the last search match')
     parser.add_argument('--footer-actions-only',action='store_true',help='UIA-only range menu, retained selection/draft and refresh over145 generated PNGs')
     parser.add_argument('--folder-toolbar-only',action='store_true',help='UIA-only single folder return action and registration form access')
     parser.add_argument('--diagnostic-footer-only',action='store_true',help='UIA-only diagnostic native close footer, no clipboard access')
@@ -90,7 +91,7 @@ def main():
     if args.shelf_picker_filter:args.detail_polish=True
     if args.empty_ai_recovery:args.detail_polish=True
     if args.setup_choice_layout:args.empty_guidance_only=True
-    if args.empty_guidance_only:args.detail_polish=True
+    if args.empty_guidance_only or args.edit_recovery_only:args.detail_polish=True
     if args.footer_actions_only:args.uia_only=True
     if args.folder_toolbar_only:args.detail_polish=True
     if args.diagnostic_footer_only:args.detail_polish=True
@@ -403,6 +404,11 @@ def main():
             from ui_empty_ai_recovery_audit import audit
             report['recovery_audit_sha256']=hashlib.sha256((REPO/'tools/ui_empty_ai_recovery_audit.py').read_bytes()).hexdigest()
             audit(ui,tree,shot,report,check,handler)
+            check('generated sources unchanged',before==sources());report['pass']=True
+        elif args.edit_recovery_only:
+            from ui_edit_recovery_audit import audit
+            report['edit_audit_sha256']=hashlib.sha256((REPO/'tools/ui_edit_recovery_audit.py').read_bytes()).hexdigest()
+            audit(ui,tree,shot,report,check,target)
             check('generated sources unchanged',before==sources());report['pass']=True
         elif args.empty_guidance_only:
             from ui_empty_guidance_audit import audit

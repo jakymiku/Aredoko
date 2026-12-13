@@ -189,8 +189,8 @@ public sealed partial class MainPage : Page
     private EditorState CurrentCommitted()=>new(string.Join(", ",draftTags),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
     private EditorState Current()=>new(string.Join(", ",EffectiveDraftTags()),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
     private bool Dirty=>active is not null && EditorState.IsDirty(saved,Current());
-    private bool HasUncommittedDraft=>active is not null && EditorState.IsDirty(saved,CurrentCommitted());
-    private bool CanRevertToInitial=>active is not null && (HasUncommittedDraft || (initialSavedItemId==active.Id && EditorState.IsDirty(initialSaved,saved)));
+    private PendingEdit PendingDetailEdit=>active is null?PendingEdit.None:saved.PendingChanges(CurrentCommitted(),Tags.Text);
+    private bool CanRevertToInitial(PendingEdit pending)=>active is not null && (pending==PendingEdit.UnsavedDraft || (initialSavedItemId==active.Id && EditorState.IsDirty(initialSaved,saved)));
     private bool FolderDirty=>folderSettingsActive && folderDraft is {IsDirty:true};
     private void Notice(string title,string message="",InfoBarSeverity severity=InfoBarSeverity.Informational,string? details=null) {
         Status.Title=title; Status.Message=message; Status.Severity=severity;
@@ -557,7 +557,9 @@ public sealed partial class MainPage : Page
         ToolTipService.SetToolTip(MainViewTitle,selectedShelfIds is not null?ShelfScopeName(summarize:false):MainViewTitle.Text);
     }
     private async Task LoadAsync(bool reuseSession=false) {
-        CloseBrowseMenus();EmptyAIRecovery.Visibility=Visibility.Collapsed;EmptyPrepareAIButton.Visibility=Visibility.Visible;EmptyResetConditionsButton.Visibility=Visibility.Collapsed;EmptyOpenFoldersButton.Visibility=Visibility.Collapsed;
+        CloseBrowseMenus();
+        EmptyAIRecovery.Visibility=EmptySearchActions.Visibility=EmptyEditQueryButton.Visibility=EmptyOpenFoldersButton.Visibility=Visibility.Collapsed;
+        EmptyPrepareAIButton.Visibility=Visibility.Visible;
         // The accepted destination owns the heading even while its request is
         // pending or fails. Never label old, disabled rows as the new results.
         UpdateLibraryHeading();Count.Text=AppText.L("検索中…","Searching…");
@@ -597,9 +599,7 @@ public sealed partial class MainPage : Page
             else Count.Text=AppText.L($"{result.Total:N0} 件",$"{result.Total:N0} items");
             var slotTotal=virtualTotal<=MaxVirtualSlots?virtualTotal:rows.Count;
             UpdateBrowseFooter(FormatLoadedPageRange(browseStart,slotTotal,virtualTotal),browseStart>0,browseStart+slotTotal<virtualTotal);
-            VisualAssets.State(EmptyArt,!HasActiveSearchConditions()&&knownRoots.Count==0&&view=="all"&&selectedShelfIds is null&&selectedTagScope is null&&selectedSearchRoots is null?"greeting":"no_results");Empty.Visibility=virtualTotal==0?Visibility.Visible:Visibility.Collapsed;
-            EmptyResetConditionsButton.Visibility=virtualTotal==0&&HasActiveSearchConditions()?Visibility.Visible:Visibility.Collapsed;
-            EmptyOpenFoldersButton.Visibility=virtualTotal==0&&!HasActiveSearchConditions()&&view=="all"&&selectedShelfIds is null&&selectedTagScope is null&&selectedSearchRoots is null&&GettingStarted.Visibility!=Visibility.Visible?Visibility.Visible:Visibility.Collapsed;
+            UpdateEmptyResultActions();
             Empty.Text=method.IsPageText?(string.IsNullOrWhiteSpace(query)?AppText.L("ページ内の文字を入力してください","Enter text to search inside book pages"):AppText.L("一致するページ本文はありません","No matching page text found"))
                 :method.IsTagSemantic?(string.IsNullOrWhiteSpace(query)?AppText.L("AIタグ候補から探す言葉を入力してください","Enter words to search AI tag suggestions"):AppText.L("AIタグ候補のAI検索データがありません","No AI search index for AI tag suggestions"))
                 :method.IsTagCandidates?AppText.L("該当するAIタグ候補はありません","No matching AI tag suggestions")
@@ -613,7 +613,7 @@ public sealed partial class MainPage : Page
                     :resultGroup==1&&result.GroupBoundary is null?AppText.L("参考候補はありません","No additional suggestions")
                     :resultGroup==0&&result.OtherTotal>0?AppText.L("しきい値以上の候補はありません","No top suggestions above threshold")
                     :AISearchStatus.Guidance(AISearchStatus.Ready,query:query))
-                :query.Length>0?AppText.L("一致する作品はありません","No matching items"):EmptyScopeGuidance();
+                :query.Length>0?AppText.L("ファイル名・タグに一致する作品はありません","No matching filenames or tags"):EmptyScopeGuidance();
             var explanation=
                 method.IsPageText ? AppText.L("抽出・保存済みのページ本文が検索対象です（同じページ内に検索語がすべて含まれる本を表示しています）。「本を開く」で先頭の一致ページへ移動できます。","Searches extracted and saved page text (shows books where a single page contains all search terms). Choose \"Open book\" to jump to the first matching page.")+(scopeWarning is null?"":" "+scopeWarning)
                 : method.IsTagSemantic ? AppText.L("AIタグ候補（英語を含む）から意味が近い作品を表示しています。確定タグとは混ざりません。類似度は正解率ではありません。承認・却下・再生成の後はAI検索データを更新してください。","Shows items whose AI tag suggestions (including English) are semantically close. Kept separate from confirmed tags. Similarity scores are not accuracy. Rebuild the AI index after approving, rejecting, or regenerating.")
@@ -735,7 +735,8 @@ public sealed partial class MainPage : Page
                     :AppText.L("検索できませんでした","Search failed");
                 EmptyPrepareAIButton.Visibility=missingAI?Visibility.Visible:Visibility.Collapsed;
                 EmptyAIRecovery.Visibility=missingAI||aiIndexingActive?Visibility.Visible:Visibility.Collapsed;
-                EmptyResetConditionsButton.Visibility=!missingAI&&!aiIndexingActive&&HasActiveSearchConditions()?Visibility.Visible:Visibility.Collapsed;
+                EmptyEditQueryButton.Visibility=Visibility.Collapsed;
+                EmptySearchActions.Visibility=!missingAI&&!aiIndexingActive&&HasActiveSearchConditions()?Visibility.Visible:Visibility.Collapsed;
                 if(aiIndexingActive){Notice(AppText.L("AI検索データを作成中","Building AI search index"),AppText.L("完了まで少し待つか、「名前・タグ」検索をご利用ください。","Please wait for indexing to finish or switch to Name & Tag search."),InfoBarSeverity.Warning);AppLog.Error(ex);}
                 else if(missingAI){Notice(AppText.L("AIの準備が必要です","AI setup required"));AppLog.Error(ex);}
                 else Failure(ex);
@@ -753,6 +754,18 @@ public sealed partial class MainPage : Page
         if(FooterPagerButtons is not null)FooterPagerButtons.Visibility=canPrev||canNext?Visibility.Visible:Visibility.Collapsed;
     }
     internal static string FormatLoadedPageRange(int start,int count,int total)=>count==0?AppText.L("0 件","0 items"):start==0&&count>=total?AppText.L($"全 {total:N0} 件",$"{total:N0} total"):AppText.L($"{start+1:N0}–{start+count:N0} 件 / 全 {total:N0} 件",$"{start+1:N0}–{start+count:N0} / {total:N0}");
+    private void UpdateEmptyResultActions()
+    {
+        // Editing a tag or a favorite can remove the last match without another LoadAsync.
+        var empty=virtualTotal==0;
+        var hasConditions=empty&&HasActiveSearchConditions();
+        var emptyLibrary=empty&&!hasConditions&&view=="all";
+        if(empty)VisualAssets.State(EmptyArt,emptyLibrary&&knownRoots.Count==0?"greeting":"no_results");
+        Empty.Visibility=empty?Visibility.Visible:Visibility.Collapsed;
+        EmptySearchActions.Visibility=hasConditions?Visibility.Visible:Visibility.Collapsed;
+        EmptyEditQueryButton.Visibility=hasConditions&&similarityOrigin is null&&!string.IsNullOrWhiteSpace(lastQuery)&&!SearchMethod.FromIndex(lastMode).UsesAIModel?Visibility.Visible:Visibility.Collapsed;
+        EmptyOpenFoldersButton.Visibility=emptyLibrary&&GettingStarted.Visibility!=Visibility.Visible?Visibility.Visible:Visibility.Collapsed;
+    }
     private string EmptyScopeGuidance()
     {
         if(selectedTagScope is not null)return AppText.L($"タグ「{selectedTagScope}」の作品はありません",$"No items with tag \"{selectedTagScope}\"");
@@ -1604,10 +1617,9 @@ public sealed partial class MainPage : Page
         finally{populating=previous;}
         UpdateLibrarySelectionTools();
     }
-    private void UpdateDetailSaveBar(bool blocked=false)
+    private void UpdateDetailSaveBar(bool blocked=false,bool showButtons=false)
     {
         if(DetailSaveBar is null||DetailSaveButtons is null)return;
-        var showButtons=active is not null&&CanRevertToInitial&&!saving&&!blocked;
         DetailSaveButtons.Visibility=showButtons?Visibility.Visible:Visibility.Collapsed;
         DetailSaveBar.Visibility=active is not null&&(showButtons||saving||blocked||!string.IsNullOrEmpty(EditStatus.Text))
             ?Visibility.Visible:Visibility.Collapsed;
@@ -1631,18 +1643,22 @@ public sealed partial class MainPage : Page
             UpdateDetailSaveBar(blocked:true);
             return;
         }
-        var canRevert=CanRevertToInitial&&!saving;
+        var pending=PendingDetailEdit;
+        var canRevert=!saving&&CanRevertToInitial(pending);
+        var canSave=!saving&&pending==PendingEdit.UnsavedDraft;
         if(canRevert)revertStatusActive=false;
         EditStatus.Text=detailSaveError is not null?detailSaveError
             :saving?AppText.L("保存しています…","Saving…")
+            :pending==PendingEdit.UnsavedDraft?AppText.L("変更はまだ保存されていません","Changes have not been saved")
+            :pending==PendingEdit.TagInput?AppText.L("入力中のタグは Enter で追加できます","Press Enter to add the typed tags")
             :canRevert?(resultsNeedRefresh?AppText.L("保存しました（再検索してください）","Saved (refresh search)"):AppText.L("✓ 変更は自動保存されました","✓ Changes saved automatically"))
             :revertStatusActive?AppText.L("変更を元に戻しました","Changes reverted")
             :"";
-        Save.Visibility=Visibility.Collapsed;
-        Save.IsEnabled=false;
+        Save.IsEnabled=canSave;
+        Save.Visibility=canSave?Visibility.Visible:Visibility.Collapsed;
         RevertEditsButton.Visibility=canRevert?Visibility.Visible:Visibility.Collapsed;
         RevertEditsButton.IsEnabled=canRevert;
-        UpdateDetailSaveBar(blocked:false);
+        UpdateDetailSaveBar(showButtons:canSave||canRevert);
     }
     private void UpdateDetailActions()
     {
@@ -1851,7 +1867,7 @@ public sealed partial class MainPage : Page
     }
     private void Editor_Changed(object sender,TextChangedEventArgs e)
     {
-        if(!populating)detailSaveError=null;
+        // TextChanged can arrive after tag validation. Only draft edits supersede its error.
         UpdateDirty();
     }
     private async void Favorite_Checked(object sender,RoutedEventArgs args)
@@ -1923,17 +1939,21 @@ public sealed partial class MainPage : Page
     public async Task<bool> ConfirmDiscardAsync() {
         if(saving||dialogOpen)return false;
         RememberCurrentLocation();
-        var hasPendingTags=active is not null&&!string.IsNullOrWhiteSpace(Tags.Text);
-        if(!FolderDirty&&!hasPendingTags)
+        var pending=PendingDetailEdit;
+        if(!FolderDirty&&pending==PendingEdit.None)
         {
             return true;
         }
         var detailsWereOpen=Details.IsPaneOpen;
         dialogOpen=true;
         try {
-            var contentText=FolderDirty
-                ? FolderTargetTitle.Text
-                : AppText.L($"未確定のタグ入力「{Tags.Text.Trim()}」があります。破棄して移動しますか？",$"You have uncommitted tag input (\"{Tags.Text.Trim()}\"). Discard it and continue?");
+            var contentText=pending switch
+            {
+                PendingEdit.UnsavedDraft=>AppText.L("作品に未保存の変更があります。入力中のタグも含め、変更を破棄しますか？","This item has unsaved changes. Discard them, including any tags you are typing?"),
+                PendingEdit.TagInput=>AppText.L($"未確定のタグ入力「{Tags.Text.Trim()}」があります。破棄して移動しますか？",$"You have uncommitted tag input (\"{Tags.Text.Trim()}\"). Discard it and continue?"),
+                _=>""
+            };
+            if(FolderDirty)contentText=FolderTargetTitle.Text+(contentText.Length>0?"\n"+contentText:"");
             var dialog=new ContentDialog {XamlRoot=XamlRoot,RequestedTheme=ActualTheme,Title=AppText.L("変更を破棄しますか？","Discard changes?"),Content=contentText,PrimaryButtonText=AppText.L("変更を破棄","Discard"),CloseButtonText=AppText.L("編集を続ける","Continue editing"),DefaultButton=ContentDialogButton.Close};
             var accepted=await dialog.ShowAsync()==ContentDialogResult.Primary;
             if(accepted)
@@ -1944,10 +1964,10 @@ public sealed partial class MainPage : Page
                     folderDraft=null;
                     OpenFolderSettingsPanel(ids);
                 }
-                if(active is not null&&!string.IsNullOrEmpty(Tags.Text))
+                if(active is not null&&pending!=PendingEdit.None)
                 {
-                    var previous=populating;populating=true;
-                    try{Tags.Text="";}finally{populating=previous;}
+                    // Discard only the unsaved draft, never earlier successful edits.
+                    RestoreDetailDraft(saved);
                     UpdateDirty();
                 }
             }
@@ -2011,11 +2031,8 @@ public sealed partial class MainPage : Page
         finally{transitions.Release();}
     }
     private async void Save_Click(object sender,RoutedEventArgs e)=>await SaveAsync();
-    private async void RevertEdits_Click(object sender,RoutedEventArgs e)
+    private void RestoreDetailDraft(EditorState baseline)
     {
-        if(!ready||populating||saving||dialogOpen||active is null||tagReviewSyncItem==active.Id||!CanRevertToInitial)return;
-        var itemId=active.Id;
-        var baseline=initialSavedItemId==itemId?initialSaved:saved;
         detailSaveError=null;
         var previous=populating;populating=true;
         try
@@ -2024,6 +2041,12 @@ public sealed partial class MainPage : Page
             Reviewed.IsChecked=baseline.Reviewed;
         }
         finally{populating=previous;}
+    }
+    private async void RevertEdits_Click(object sender,RoutedEventArgs e)
+    {
+        if(!ready||populating||saving||dialogOpen||active is null||tagReviewSyncItem==active.Id||!CanRevertToInitial(PendingDetailEdit))return;
+        var itemId=active.Id;
+        RestoreDetailDraft(initialSavedItemId==itemId?initialSaved:saved);
         if(EditorState.IsDirty(saved,CurrentCommitted()))
         {
             await SaveAsync(commitPendingTagBox:false,isRevert:true);
@@ -2216,6 +2239,10 @@ public sealed partial class MainPage : Page
         Search_Click(sender,new RoutedEventArgs());
     }
     private async void Search_Click(object sender,RoutedEventArgs e){searchTimer.Stop();await NavigateAsync(0,true);}
+    private void EmptyEditQuery_Click(object sender,RoutedEventArgs e)
+    {
+        if(ready&&!dialogOpen&&!queryComposing&&Query.Focus(FocusState.Keyboard))Query.SelectAll();
+    }
     private async void EmptyLiteralSearch_Click(object sender,RoutedEventArgs e)
     {
         searchTimer.Stop();
