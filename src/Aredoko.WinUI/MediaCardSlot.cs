@@ -699,6 +699,15 @@ internal sealed class MediaCardSlot
     public void BindRow(MediaRow row, int ordinal, string kindBadgeText, string detailKindLabel, string fileDetailsText)
     {
         var wasTooltipsBound = TooltipsBound;
+        var rowChanged = CurrentRow is null || CurrentRow.Id != row.Id || !string.Equals(CurrentRow.PreviewKey, row.PreviewKey, StringComparison.Ordinal);
+        if (rowChanged)
+        {
+            CancelThumbnailRequest();
+            PreviewImage.Source = null;
+            Placeholder.Visibility = Visibility.Visible;
+            PreviewStatus.Text = "";
+            PreviewStatus.Visibility = Visibility.Collapsed;
+        }
         TooltipsBound = false;
         CurrentRow = row;
         CurrentOrdinal = ordinal;

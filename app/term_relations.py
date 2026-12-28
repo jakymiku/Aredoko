@@ -17,6 +17,7 @@ word, never overrides kind/view filters, and is reported back so the UI can
 show which related words were included. Entries live in the catalog DB and
 are created only by the user; nothing is shipped or downloaded.
 """
+from contextlib import nullcontext
 import json
 from search_terms import normalize
 
@@ -72,8 +73,9 @@ def validate_entry(body):
 
 
 class TermRelations:
-    def __init__(self, connect):
+    def __init__(self, connect, *, guard=None):
         self.connect = connect
+        self._guard = guard if guard is not None else nullcontext()
         with self.connect() as db:
             db.executescript(SCHEMA)
 
@@ -91,7 +93,8 @@ class TermRelations:
         key = normalize(entry['term'])
         values = (entry['term'], key, json.dumps(entry['aliases'], ensure_ascii=False),
                   json.dumps(entry['related'], ensure_ascii=False))
-        with self.connect() as db:
+        with self._guard, self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             exists = db.execute('SELECT 1 FROM term_relations WHERE term_key=?', (key,)).fetchone()
             if not exists and db.execute('SELECT count(*) FROM term_relations').fetchone()[0] >= MAX_ENTRIES:
                 raise ValueError(f'At most {MAX_ENTRIES} related-term entries')
@@ -127,7 +130,8 @@ class TermRelations:
             if key in keys:
                 raise ValueError(f'Entry {index}: duplicate term {entry["term"]}')
             keys.add(key); entries.append((key, entry))
-        with self.connect() as db:
+        with self._guard, self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             existing = {row[0] for row in db.execute('SELECT term_key FROM term_relations')}
             if len(existing | keys) > MAX_ENTRIES:
                 raise ValueError(f'At most {MAX_ENTRIES} related-term entries after import')
@@ -141,7 +145,8 @@ class TermRelations:
 
     def delete(self, term):
         key = normalize(_word(term, 'term'))
-        with self.connect() as db:
+        with self._guard, self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             removed = db.execute('DELETE FROM term_relations WHERE term_key=?', (key,)).rowcount
         if not removed:
             raise KeyError(term)

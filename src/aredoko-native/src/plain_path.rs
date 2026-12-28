@@ -67,7 +67,7 @@ impl FileIdentity {
 pub fn filetime_to_mtime_ns(ft: &FILETIME) -> i64 {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     let unix_ns = (ticks as i128 - 116_444_736_000_000_000i128) * 100i128;
-    unix_ns as i64
+    unix_ns.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 pub fn to_wide_no_nul(s: &str) -> Result<Vec<u16>, i32> {
@@ -433,5 +433,9 @@ mod tests {
         assert_eq!(root_prefix_len(&to_u16(r"C:\foo")), 3);
         assert_eq!(root_prefix_len(&to_u16(r"\\?\UNC\server\share\dir")), 21);
         assert_eq!(root_prefix_len(&to_u16(r"\\server\share\dir")), 15);
+        assert_eq!(
+            filetime_to_mtime_ns(&FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }),
+            i64::MIN
+        );
     }
 }

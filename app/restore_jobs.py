@@ -355,6 +355,11 @@ class RestoreJobManager:
                 else:
                     manifest_data = report
 
+            # Terminal state under job._lock releases ownership to discard/start.
+            # All filesystem work must finish before that publication.
+            _remove_owned(extract_dir, extract_identity)
+            extract_dir = None
+
             with job._lock:
                 if job._cancelled.is_set():
                     raise InterruptedError('Restore cancelled')
@@ -366,12 +371,17 @@ class RestoreJobManager:
                 job.result = report
 
         except InterruptedError:
+            _remove_owned(staging_path, job._staging_identity)
+            _remove_owned(extract_dir, extract_identity)
+            extract_dir = None
             with job._lock:
                 job.state = 'cancelled'
                 job.message = 'リストアを中止しました。'
                 job.error = None
-            _remove_owned(staging_path, job._staging_identity)
         except Exception as error:
+            _remove_owned(staging_path, job._staging_identity)
+            _remove_owned(extract_dir, extract_identity)
+            extract_dir = None
             with job._lock:
                 if job._cancelled.is_set():
                     job.state = 'cancelled'
@@ -381,9 +391,9 @@ class RestoreJobManager:
                     job.state = 'failed'
                     job.message = 'リストアに失敗しました。'
                     job.error = str(error)
-            _remove_owned(staging_path, job._staging_identity)
         finally:
-            _remove_owned(extract_dir, extract_identity)
+            if extract_dir is not None:
+                _remove_owned(extract_dir, extract_identity)
 
 
 def _remove_owned(path, owned_identity):
@@ -448,9 +458,12 @@ class RestoreStagingJobs:
         if not isinstance(source, str) or not 1 <= len(source) <= 4096 or not Path(source).is_absolute() or any(ord(c) < 32 for c in source):
             raise ValueError('Select an absolute backup path')
         with self.lock:
-            if self.closed or self.recovery_error is not None or self.restart_requested or self.current and (self.current._thread.is_alive() or self.current.state == 'completed'):
+            if self.closed or self.recovery_error is not None or self.restart_requested:
                 raise RestoreBusy('A restore preparation already exists')
-            # A failed/cancelled worker has stopped before its record is released.
+            if self.current is not None:
+                with self.current._lock:
+                    if self.current.state not in ('failed', 'cancelled'):
+                        raise RestoreBusy('A restore preparation already exists')
             self.manager._jobs.clear()
             self.current = self.manager.start_job(source, without_vectors=body['without_vectors'])
             return self.snapshot()
@@ -473,8 +486,9 @@ class RestoreStagingJobs:
             job = self.current
             if job is None or job.job_id != body['job_id']:
                 raise KeyError('Restore job changed')
-            if self.restart_requested or job._thread.is_alive() or job.state in ACTIVE_STATES:
-                raise RestoreBusy('Wait for the restore worker to stop')
+            with job._lock:
+                if self.restart_requested or job.state not in TERMINAL_STATES:
+                    raise RestoreBusy('Wait for the restore worker to stop')
             if job._staging_identity is not None:
                 _remove_owned(job.staging_path, job._staging_identity)
                 if job.staging_path.exists() or job.staging_path.is_symlink():
@@ -492,6 +506,9 @@ class RestoreStagingJobs:
         with self.lock:
             if self.closed or self.handoff is None or self.restart_requested:raise RestoreBusy('Owned restore restart unavailable')
             if self.current is None or body['job_id']!=self.current.job_id:raise KeyError('Restore job changed')
+            # The handoff also requires the thread itself to have exited.
+            if self.current.state == 'completed' and self.current._thread.is_alive():
+                self.current._thread.join(timeout=1)
             try:self.handoff.publish(self.current)
             except (ValueError,OSError,RuntimeError) as error:raise RestoreBusy('Restore handoff could not be published') from error
             self.restart_requested=True

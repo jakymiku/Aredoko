@@ -458,6 +458,21 @@ public sealed partial class MainPage
                 selected.Favorite=value;updatingFavorite=true;
                 try{SyncFavoriteToggle(value);}finally{updatingFavorite=false;}
             }
+            else if(!favorite&&active is {} selectedShelfItem&&ids.Contains(selectedShelfItem.Id))
+            {
+                // Keep active detail shelf state synchronized even when the item is
+                // currently outside the realized rows dictionary (e.g., after Ctrl+End).
+                var baseSaved=saved.ShelfIds??[];
+                var updatedSaved=(operation==SelectionOperation.ShelvesAdd?baseSaved.Union(shelves):baseSaved.Except(shelves)).Order().ToArray();
+                var updatedEditing=(operation==SelectionOperation.ShelvesAdd?editingShelfIds.Union(shelves):editingShelfIds.Except(shelves)).Order().ToArray();
+                var savedShelfName=updatedSaved.Length==0?"":ShelfName(updatedSaved.Min());
+                saved=saved with {Shelf=savedShelfName,ShelfIds=updatedSaved};
+                if(initialSavedItemId==selectedShelfItem.Id)initialSaved=initialSaved with {Shelf=savedShelfName,ShelfIds=updatedSaved};
+                selectedShelfItem.ShelfIds=updatedSaved;
+                selectedShelfItem.Shelf=savedShelfName;
+                editingShelfIds=updatedEditing;
+                UpdateShelfEditorLabel();
+            }
             if(detailsWereOpen&&!disposed)Details.IsPaneOpen=true;
             if(!kept)await RefreshResultRowsAfterEditAsync(favoriteOnly:favorite);
             UpdateLibrarySelectionTools();if(!resultsNeedRefresh)Notice(AppText.L("保存しました","Saved"),AppText.L($"{ids.Length:N0} 件の整理を保存しました。",$"Saved changes for {ids.Length:N0} items."));

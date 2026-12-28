@@ -127,7 +127,7 @@ pub unsafe extern "C" fn aredoko_score_f32_batch(
             (1, best_score, best_idx)
         };
 
-        if n_vectors >= 512 {
+        if n_vectors >= 128 {
             scores_out
                 .par_iter_mut()
                 .zip(best_q_out.par_iter_mut())

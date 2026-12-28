@@ -187,7 +187,7 @@ public static class Protocol
     {
         using var doc = JsonDocument.Parse(text);
         var root = doc.RootElement;
-        var result = new SearchResponse { Total = root.GetProperty("total").GetInt32(), CoverageLimit = root.TryGetProperty("coverage_limit",out var coverage) ? coverage.GetInt32() : null };
+        var result = new SearchResponse { Total = root.GetProperty("total").GetInt32(), CoverageLimit = root.TryGetProperty("coverage_limit",out var coverage) && coverage.ValueKind == JsonValueKind.Number ? coverage.GetInt32() : null };
         if(root.TryGetProperty("search_complete",out var complete))
         {
             if(complete.ValueKind is not (JsonValueKind.True or JsonValueKind.False))

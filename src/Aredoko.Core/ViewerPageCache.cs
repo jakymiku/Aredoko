@@ -56,7 +56,7 @@ public sealed class ViewerPageCache<TKey,TValue> : IDisposable where TKey:notnul
         // for interactive work. Decode tasks for a spread can still overlap.
         await sourceGate.WaitAsync(token);
         try{response=await source(cached?.ETag,token);}
-        catch{lock(sync){if(generation==epoch)Remove(key);}throw;}
+        catch(Exception ex) when(ex is not OperationCanceledException){lock(sync){if(generation==epoch)Remove(key);}throw;}
         finally{sourceGate.Release();}
         token.ThrowIfCancellationRequested();
         lock(sync){if(disposed||generation!=epoch)throw new OperationCanceledException(token);}

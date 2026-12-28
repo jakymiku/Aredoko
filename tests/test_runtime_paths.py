@@ -55,6 +55,16 @@ class RuntimePathsTests(unittest.TestCase):
         self.assertEqual(worker.call_args.args[0], Path(sys.executable))
         self.assertEqual(worker.call_args.args[1], self.models / 'laya-multilingual')
 
+    @unittest.skipUnless(os.name == 'nt', 'NTFS junction')
+    def test_model_directory_rejects_junction_above_missing_model(self):
+        import _winapi
+        junction = self.repo / 'alias'
+        _winapi.CreateJunction(str(self.models), str(junction))
+        self.assertEqual(model_directory(self.repo, 'pending/model', self.models),
+                         self.models / 'pending/model')
+        with self.assertRaisesRegex(ValueError, 'Linked model directory'):
+            model_directory(self.repo, 'pending/model', junction)
+
     def test_model_root_escape_and_links_are_rejected(self):
         with self.assertRaises(ValueError):model_directory(self.repo, '../outside', self.models)
         link = self.repo / 'linked models'

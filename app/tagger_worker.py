@@ -264,7 +264,8 @@ def main():
     parser.add_argument('--models-root',type=Path)
     args=parser.parse_args()
     from ai_worker import monitor_parent
-    threading.Thread(target=monitor_parent,args=(args.parent_pid,),daemon=True).start()
+    for owner in {args.parent_pid, os.getppid()}:
+        threading.Thread(target=monitor_parent, args=(owner,), daemon=True).start()
     os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1')
     session=None
     try:

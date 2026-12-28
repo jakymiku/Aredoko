@@ -420,6 +420,7 @@ internal static class UiStrings
         ["設定を保存しています。"] = "Saving settings.",
         ["実推論の確認と設定保存が完了しました。Aredokoを再起動して反映してください。"] = "Inference check passed and settings saved. Restart Aredoko to apply.",
         ["設定は保存済みです。状態を再確認してください。"] = "Settings saved. Please refresh status.",
+        ["設定は保存済みです。状態の再確認が必要です。"] = "Settings saved. Status refresh is required.",
         ["準備を中止しました。既存設定は保持しています。"] = "Setup cancelled. Existing settings were preserved.",
         ["AI環境を準備できませんでした。診断情報を確認してください。"] = "Failed to prepare AI environment. Check Diagnostics.",
         ["安全な区切りまで待って中止しています。モデル動作確認は応答まで時間がかかる場合があります。"] = "Waiting for a safe checkpoint to cancel. Model verification may take a moment to stop.",

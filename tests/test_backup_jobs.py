@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import sys,tempfile,threading,unittest
+import os
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 from production import ProductionCatalog
@@ -17,6 +18,24 @@ class BackupJobsTests(unittest.TestCase):
     def quiesce(self,*,cancelled=None):yield
     def jobs(self,**kwargs):
         value=BackupJobs(self.cat,quiesce=self.quiesce,**kwargs);self.addCleanup(value.close);return value
+    def test_log_overlap_is_rejected_before_starting_worker(self):
+        logs=self.base/'data'/'logs'
+        jobs=self.jobs(logs_dir=logs)
+        destinations=[logs,logs/'bundle',logs.parent,logs.parent/'other'/'..'/'logs'/'bundle']
+        if os.name=='nt':
+            import _winapi
+            logs.mkdir(parents=True)
+            alias=self.base/'alias'
+            _winapi.CreateJunction(str(logs),str(alias))
+            destinations.append(alias/'backup')
+        for path in destinations:
+            with self.subTest(path=path),self.assertRaisesRegex(ValueError,'logs directory'):
+                jobs.start({**self.body,'output':str(path)})
+            self.assertIsNone(jobs.thread)
+            self.assertEqual(jobs.snapshot()['state'],'idle')
+        jobs.start({**self.body,'output':str(self.base/'logs-backup')})
+        jobs.thread.join(5)
+        self.assertEqual(jobs.snapshot()['state'],'complete')
     def test_real_owned_capture_can_be_restored(self):
         jobs=self.jobs();job=jobs.start(self.body);jobs.thread.join(5)
         value=jobs.snapshot(job['job_id']);self.assertEqual(value['state'],'complete');self.assertTrue(value['published'])

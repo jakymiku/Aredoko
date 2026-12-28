@@ -347,7 +347,7 @@ public sealed partial class MainPage
             }
             RestoreSelection(); await FocusRowAsync(itemId); UpdateLibrarySelectionTools(); return;
         }
-        if (Dirty && !await ConfirmDiscardAsync()) return;
+        if (PendingDetailEdit != PendingEdit.None && !await ConfirmDiscardAsync()) return;
         MediaRow? selected;
         if (browseStart == 0 && resultKeys.Count == virtualTotal)
         {

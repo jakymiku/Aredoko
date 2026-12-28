@@ -272,6 +272,18 @@ class LibraryIndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.index.add_root(link)
 
+    @unittest.skipUnless(os.name == 'nt', 'NTFS junction')
+    def test_registration_rejects_junction_ancestor_before_resolving(self):
+        import _winapi
+        nested = self.media / 'nested'
+        nested.mkdir()
+        junction = self.base / 'alias'
+        _winapi.CreateJunction(str(self.media), str(junction))
+        with self.assertRaisesRegex(ValueError, 'Reparse-point'):
+            self.index.add_root(junction / 'nested')
+        self.assertEqual(self.index.roots(), [])
+        self.index.add_root(nested)
+
     def test_overlapping_and_duplicate_roots_rejected(self):
         child = self.media / 'child'
         child.mkdir()

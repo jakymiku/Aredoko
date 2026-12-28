@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 import json,re,secrets,threading
 from live_backup import capture_live,BackupSelection
+from log_manager import is_within_logs_dir
 from storage_lease import StorageBusyError
 from storage_backup import _configuration
 
@@ -15,9 +16,10 @@ ID=re.compile(r'[0-9a-f]{32}\Z')
 class BackupBusy(RuntimeError):pass
 
 class BackupJobs:
-    def __init__(self,catalog,*,quiesce,configuration=None,capture=capture_live):
+    def __init__(self,catalog,*,quiesce,configuration=None,capture=capture_live,logs_dir=None):
         if not callable(quiesce):raise ValueError('Writer coordination required')
         self.catalog=catalog;self.quiesce=quiesce;self.configuration=configuration or (lambda:{})
+        self.logs_dir=logs_dir
         self.capture=capture;self.lock=threading.RLock();self.thread=None
         self.closed=False;self.committed=False;self.cancelled=threading.Event()
         self.value={'job_id':None,'state':'idle','stage':'idle','published':False,'cancel_requested':False,
@@ -35,6 +37,8 @@ class BackupJobs:
         if not isinstance(body,dict) or not {'consent','output','selection'}<=set(body) or set(body)-{'consent','output','selection','viewer_settings'} or body['consent'] is not True:raise ValueError('Explicit backup consent and destination required')
         destination=body['output'];selected=body['selection']
         if not isinstance(destination,str) or not 1<=len(destination)<=4096 or not Path(destination).is_absolute() or any(ord(char)<32 for char in destination):raise ValueError('Select an absolute backup directory')
+        if self.logs_dir is not None and is_within_logs_dir(destination,self.logs_dir):
+            raise ValueError('Backup destination cannot overlap the logs directory')
         if not isinstance(selected,dict) or set(selected)!={'settings','history','reader_progress','vectors'}:raise ValueError('Invalid backup selection')
         selection=BackupSelection(**selected)
         viewer_data=None

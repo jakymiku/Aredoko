@@ -3,6 +3,7 @@ import json
 from shelves import shelf_clause
 from library_index import TYPES
 from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
+from production import _exclude_matcher
 from search_terms import normalize, split_terms
 from tag_suggestions import SuggestionConflict
 from ai_search import AIBusy
@@ -41,11 +42,22 @@ def search_candidates(service, query='', kind='', view='all', page=0, root_ids=N
                    'b.id=(SELECT max(latest.id) FROM tag_proposal_batches latest WHERE latest.item_id=i.id)',
                    "EXISTS(SELECT 1 FROM tag_proposals p WHERE p.batch_id=b.id AND p.state='pending')"]
             values=[]
+            rules={r['id']:tuple(json.loads(r['excludes_json'])) for r in db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1')}
             if root_ids is not None:
+                if any(rid not in rules for rid in root_ids):raise ValueError('Unknown registered root')
                 placeholders=','.join('?' for _ in root_ids)
-                active=db.execute(f'SELECT count(*) FROM library_roots WHERE enabled=1 AND id IN ({placeholders})',root_ids).fetchone()[0]
-                if active!=len(root_ids):raise ValueError('Unknown registered root')
                 where.append(f'l.root_id IN ({placeholders})');values.extend(root_ids)
+            relevant_ids=rules.keys() if root_ids is None else root_ids
+            matchers={rid:_exclude_matcher(rules[rid]) for rid in relevant_ids}
+            excluded_roots=[rid for rid,matcher in matchers.items() if matcher is not None]
+            if excluded_roots:
+                db.create_function('aredoko_location_visible',2,lambda root,path:int(root in rules and (matchers.get(root) is None or not matchers[root](path))),deterministic=True)
+                if len(excluded_roots)==len(relevant_ids):
+                    where.append('aredoko_location_visible(l.root_id,l.relative_path)=1')
+                else:
+                    marks=','.join('?' for _ in excluded_roots)
+                    where.append(f'(l.root_id NOT IN ({marks}) OR aredoko_location_visible(l.root_id,l.relative_path)=1)')
+                    values.extend(excluded_roots)
             clauses,parameters=kind_clause(kind);where.extend(clauses);values.extend(parameters)
             where.extend({'all':[],'favorites':['i.favorite=1'],'unreviewed':['i.reviewed=0'],'shelf':["i.shelf<>''"]}[view])
             shelf_where,shelf_values=shelf_clause(shelf,shelf_ids)

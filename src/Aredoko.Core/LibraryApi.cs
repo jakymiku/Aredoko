@@ -10,7 +10,13 @@ public sealed class LibraryApi : IDisposable
     private readonly HttpClient client;
     // This authenticated API is always loopback. Never send its token/media to
     // a machine-configured proxy or spend startup time on proxy discovery.
-    public LibraryApi() : this(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { }
+    public LibraryApi() : this(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(8),
+        PooledConnectionLifetime = TimeSpan.FromSeconds(240),
+    }) { }
     private readonly HttpClient tagClient;
     private readonly HttpClient aiClient;
     public BackupClient Backups {get;}
@@ -101,7 +107,7 @@ public sealed class LibraryApi : IDisposable
         if(view=="history")
         {
             if(semantic||source!="all")throw new ArgumentException(AppText.L("閲覧履歴は名前・タグ検索を使ってください。", "Use Name/Tag search for reading history."));
-            return Protocol.ParseSearch(await client.GetStringAsync(FolderSearch.LiteralRouteMulti(q,kind,view,page,rootIds),cancellation));
+            return Protocol.ParseSearch(await GetTextAsync(FolderSearch.LiteralRouteMulti(q,kind,view,page,rootIds),cancellation));
         }
         if(source is "pending-proposals" or "pending-proposals-semantic")
         {
@@ -177,16 +183,16 @@ public sealed class LibraryApi : IDisposable
         if (response.Content.Headers.ContentLength is not long size || size < 1 || size > PreviewPolicy.MaxSourceBytes)
             return null;
         await using var source = await response.Content.ReadAsStreamAsync(cancellation);
-        using var output = new MemoryStream((int)size);
-        var buffer = new byte[16 * 1024];
-        int read;
-        while ((read = await source.ReadAsync(buffer, cancellation)) != 0)
+        var data = new byte[(int)size];
+        var offset = 0;
+        while (offset < data.Length)
         {
-            if (output.Length + read > PreviewPolicy.MaxSourceBytes) return null;
-            output.Write(buffer, 0, read);
+            var read = await source.ReadAsync(data.AsMemory(offset), cancellation);
+            if (read == 0) return null;
+            offset += read;
         }
-        if (output.Length != size) return null;
-        var data = output.ToArray();
+        var extra = new byte[1];
+        if (await source.ReadAsync(extra, cancellation) != 0) return null;
         if (requirePng && (data.Length < 8 || !data.AsSpan(0, 8).SequenceEqual(new byte[] {137,80,78,71,13,10,26,10}))) return null;
         return data;
     }

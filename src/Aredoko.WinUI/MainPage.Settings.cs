@@ -953,14 +953,16 @@ public sealed partial class MainPage
         finally{logViewerPopulating=false;}
     }
     private static string FormatLogBytes(long bytes)=>bytes<1024?$"{bytes} B":bytes<1024*1024?$"{bytes/1024.0:F1} KB":$"{bytes/(1024.0*1024.0):F2} MB";
+    private long logReadGeneration;
     private async Task ReadLogFileAsync(string fileId)
     {
         if(disposed||SettingsLogContentBox is null||SettingsLogStatusText is null||string.IsNullOrEmpty(fileId))return;
         selectedLogFileId=fileId;
+        var gen=++logReadGeneration;
         try
         {
             var data=await api.GetAsync($"api/library/logs/read?file={Uri.EscapeDataString(fileId)}&max_bytes=131072");
-            if(disposed)return;
+            if(disposed||gen!=logReadGeneration||!string.Equals(selectedLogFileId,fileId,StringComparison.Ordinal))return;
             var sz=data["size_bytes"]?.GetValue<long>()??0;
             var trunc=data["truncated"]?.GetValue<bool>()==true;
             var content=data["content"]?.GetValue<string>()??"";
@@ -969,7 +971,7 @@ public sealed partial class MainPage
                 ? AppText.L($"{fileId} の最新部分を表示中（全体 {FormatLogBytes(sz)}）",$"Showing latest tail of {fileId} (total {FormatLogBytes(sz)})")
                 : AppText.L($"{fileId} を表示中（{FormatLogBytes(sz)}）",$"Viewing {fileId} ({FormatLogBytes(sz)})");
         }
-        catch(Exception ex){SettingsLogStatusText.Text=AppText.L("ログを読み込めません: ","Could not read log: ")+AppText.TranslateBackend(ex.Message);}
+        catch(Exception ex){if(!disposed&&gen==logReadGeneration)SettingsLogStatusText.Text=AppText.L("ログを読み込めません: ","Could not read log: ")+AppText.TranslateBackend(ex.Message);}
     }
     private async void SettingsMaxLogSize_Changed(object sender,SelectionChangedEventArgs e)
     {

@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import stat
 import tempfile
 import threading
 
@@ -17,6 +17,8 @@ MAX_READ_BYTES = 262_144
 CONFIG_FILENAME = 'log-settings.json'
 
 _LOCK = threading.RLock()
+_SESSION = re.compile(r'\d{8}-\d{6}-[0-9a-f]{32}\Z', re.ASCII)
+_STARTUP_LOG = re.compile(r'(?:frontend-)?startup-[0-9a-f]{32}\.log\Z')
 _TRIM_MARKER = b'[... older log entries trimmed to respect max log size ...]\n'
 
 
@@ -26,18 +28,44 @@ def validate_max_log_mb(value):
     return value
 
 
-def _safe_non_symlink_chain(root, target):
-    resolved_root = Path(root).resolve()
-    current = target
-    while True:
-        if current.is_symlink():
+def is_within_logs_dir(target_path, logs_dir):
+    """Reject overlap in either direction, including aliases and new destinations."""
+    target = Path(os.path.abspath(target_path))
+    logs = Path(os.path.abspath(logs_dir))
+    if target.is_relative_to(logs) or logs.is_relative_to(target):
+        return True
+    try:
+        target, logs = target.resolve(), logs.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError('Cannot verify backup destination') from error
+    return target.is_relative_to(logs) or logs.is_relative_to(target)
+
+
+def _linked(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+
+
+def _ordinary_file(info):
+    return stat.S_ISREG(info.st_mode) and not _linked(info) and info.st_nlink == 1
+
+
+def _safe_non_symlink_chain(root, target, *, missing=False):
+    root, target = Path(root).absolute(), Path(target).absolute()
+    if not target.is_relative_to(root) or '..' in target.parts:
+        return False
+    # Inspect ancestors from the drive down, including those above the logs root.
+    for part in reversed((target, *target.parents)):
+        try:
+            info = part.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return missing
+        except OSError:
             return False
-        if current == root or current.resolve() == resolved_root:
-            return True
-        parent = current.parent
-        if parent == current:
+        if part == target and target != root:
+            return _ordinary_file(info)
+        if _linked(info) or not stat.S_ISDIR(info.st_mode):
             return False
-        current = parent
+    return True
 
 
 def _config_path(data_dir):
@@ -47,7 +75,7 @@ def _config_path(data_dir):
 def load_log_config(data_dir):
     path = _config_path(data_dir)
     try:
-        if not path.exists() or path.is_symlink() or path.stat().st_size > 4096:
+        if not _safe_non_symlink_chain(data_dir, path) or path.stat(follow_symlinks=False).st_size > 4096:
             return {'max_log_mb': DEFAULT_MAX_LOG_MB}
         payload = json.loads(path.read_text(encoding='utf-8-sig'))
         if (not isinstance(payload, dict)
@@ -62,13 +90,13 @@ def load_log_config(data_dir):
 def save_log_config(data_dir, max_log_mb):
     limit_mb = validate_max_log_mb(max_log_mb)
     data_path = Path(data_dir)
-    data_path.mkdir(parents=True, exist_ok=True)
     path = _config_path(data_path)
-    if path.is_symlink():
-        raise ValueError('Unsafe log settings file')
     serialized = json.dumps({'version': 1, 'max_log_mb': limit_mb}, ensure_ascii=False)
     tmp_path = None
     with _LOCK:
+        if not _safe_non_symlink_chain(data_path, path, missing=True):
+            raise ValueError('Unsafe log settings file')
+        data_path.mkdir(parents=True, exist_ok=True)
         try:
             fd, tmp_path = tempfile.mkstemp(prefix='.log-settings-', suffix='.tmp', dir=data_path)
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -82,36 +110,45 @@ def save_log_config(data_dir, max_log_mb):
 
 
 def _trim_file_keep_newest(path, target_bytes):
-    if path.is_symlink() or not path.is_file():
+    if target_bytes < 1024 or not _safe_non_symlink_chain(path.parent, path):
         return 0
+    tmp_path = None
     try:
-        size = path.stat().st_size
-    except OSError:
-        return 0
-    if size <= target_bytes or target_bytes < 1024:
-        return 0
-    keep = max(512, target_bytes // 2)
-    try:
+        original = path.stat(follow_symlinks=False)
+        size = original.st_size
+        if not _ordinary_file(original) or size <= target_bytes:
+            return 0
+        keep = target_bytes // 2
         with path.open('rb') as stream:
-            stream.seek(max(0, size - keep))
-            tail = stream.read()
+            stream.seek(size - keep)
+            tail = stream.read(keep)
         nl = tail.find(b'\n')
         if 0 <= nl < len(tail) - 1:
             tail = tail[nl + 1:]
         new_data = _TRIM_MARKER + tail
-        with path.open('wb') as stream:
+        # Never truncate a live log in place. A sharing violation leaves it intact.
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            tmp_path = Path(stream.name)
             stream.write(new_data)
-        return max(0, size - len(new_data))
+        current = path.stat(follow_symlinks=False)
+        if (not _ordinary_file(current) or not os.path.samestat(original, current)
+                or current.st_size != size or current.st_mtime_ns != original.st_mtime_ns):
+            return 0
+        os.replace(tmp_path, path)
+        tmp_path = None
+        return size - len(new_data)
     except OSError:
         return 0
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink()
 
 
 def append_ai_index_log(logs_dir, line, *, max_log_mb=None, data_dir=None):
     if not logs_dir:
         return
     logs_path = Path(logs_dir)
-    if logs_path.is_symlink():
-        return
     if max_log_mb is None:
         max_log_mb = load_log_config(data_dir)['max_log_mb'] if data_dir else DEFAULT_MAX_LOG_MB
     limit_mb = validate_max_log_mb(max_log_mb)
@@ -119,135 +156,115 @@ def append_ai_index_log(logs_dir, line, *, max_log_mb=None, data_dir=None):
     stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     clean_line = str(line).replace('\r', ' ').replace('\n', ' ')
     entry = f'{stamp} {clean_line}\n'.encode('utf-8', errors='replace')
-    with _LOCK:
-        logs_path.mkdir(parents=True, exist_ok=True)
+    with _LOCK, suppress(PermissionError):
         target = logs_path / 'ai-index.log'
-        if target.is_symlink():
+        if not _safe_non_symlink_chain(logs_path, target, missing=True):
             return
+        logs_path.mkdir(parents=True, exist_ok=True)
         with target.open('ab') as stream:
+            if not _ordinary_file(os.fstat(stream.fileno())):
+                return
             stream.write(entry)
-        with suppress(OSError):
-            if target.stat().st_size > max_file_bytes:
-                _trim_file_keep_newest(target, max_file_bytes)
+            size = stream.tell()
+        if size > max_file_bytes:
+            _trim_file_keep_newest(target, max_file_bytes)
 
 
 def _walk_ordinary_files(logs_path):
     files = []
-    if not logs_path.exists() or logs_path.is_symlink() or not logs_path.is_dir():
+    if not _safe_non_symlink_chain(logs_path, logs_path):
         return files
-    for dirpath, dirnames, filenames in os.walk(logs_path, topdown=True, followlinks=False):
-        dp = Path(dirpath)
-        kept = []
-        for d in dirnames:
-            child = dp / d
-            if not child.is_symlink():
-                kept.append(d)
-        dirnames[:] = kept
-        for f in filenames:
-            fp = dp / f
-            if fp.is_symlink():
-                continue
+    pending = [logs_path]
+    while pending:
+        directory = pending.pop()
+        try:
+            children = list(directory.iterdir())
+        except OSError:
+            continue
+        for child in children:
             try:
-                st = fp.stat()
+                info = child.stat(follow_symlinks=False)
             except OSError:
                 continue
-            files.append((fp, st.st_size, st.st_mtime))
+            if stat.S_ISDIR(info.st_mode) and not _linked(info):
+                pending.append(child)
+            elif _ordinary_file(info):
+                files.append((child, info.st_size, info.st_mtime))
     return files
 
 
-def _dir_size_and_mtime(dir_path):
-    total = 0
-    latest = 0.0
+def _prune_candidates(logs_path, active):
+    candidates = []
     try:
-        latest = dir_path.stat().st_mtime
+        children = list(logs_path.iterdir())
     except OSError:
-        return 0, 0.0
-    for fp, sz, mt in _walk_ordinary_files(dir_path):
-        total += sz
-        if mt > latest:
-            latest = mt
-    return total, latest
+        return candidates
+    for child in children:
+        try:
+            info = child.stat(follow_symlinks=False)
+            if _STARTUP_LOG.fullmatch(child.name) and _ordinary_file(info):
+                candidates.append((info.st_mtime, None, [(child, info)]))
+                continue
+            if (not _SESSION.fullmatch(child.name) or not stat.S_ISDIR(info.st_mode)
+                    or _linked(info) or child.resolve() == active):
+                continue
+            # A filtered walk would hide unsafe siblings and incomplete listings.
+            files = []
+            latest = info.st_mtime
+            for path in child.iterdir():
+                entry = path.stat(follow_symlinks=False)
+                if not path.name.endswith(('.log', '.log.bak')) or not _ordinary_file(entry):
+                    break
+                files.append((path, entry))
+                latest = max(latest, entry.st_mtime)
+            else:
+                candidates.append((latest, child, files))
+        except OSError:
+            continue
+    return sorted(candidates, key=lambda item: item[0])
 
 
 def enforce_log_limit(logs_dir, max_log_mb, *, active_session_dir=None, clear_old=False):
     limit_mb = validate_max_log_mb(max_log_mb)
     max_bytes = limit_mb * 1024 * 1024
     logs_path = Path(logs_dir)
-    if not logs_path.exists() or logs_path.is_symlink():
-        return {'total_bytes': 0, 'pruned_files': 0, 'max_log_mb': limit_mb}
-    active_resolved = Path(active_session_dir).resolve() if active_session_dir else None
     pruned = 0
     with _LOCK:
-        files = _walk_ordinary_files(logs_path)
-        total_bytes = sum(sz for _, sz, _ in files)
-        if clear_old or total_bytes > max_bytes:
-            candidates = []
-            try:
-                children = list(logs_path.iterdir())
-            except OSError:
-                children = []
-            for child in children:
-                if child.is_symlink():
-                    continue
-                if child.is_dir():
-                    try:
-                        if active_resolved is not None and child.resolve() == active_resolved:
-                            continue
-                    except OSError:
-                        continue
-                    sz, mt = _dir_size_and_mtime(child)
-                    file_count = len(_walk_ordinary_files(child))
-                    candidates.append(('dir', mt, child, sz, max(1, file_count)))
-                elif child.is_file() and (
-                    child.name.startswith('startup-') or child.name.startswith('frontend-startup-')
-                ):
-                    try:
-                        st = child.stat()
-                    except OSError:
-                        continue
-                    candidates.append(('file', st.st_mtime, child, st.st_size, 1))
-            candidates.sort(key=lambda item: item[1])
-            for kind, _, target, sz, cnt in candidates:
+        total_bytes = sum(sz for _, sz, _ in _walk_ordinary_files(logs_path))
+        if (clear_old or total_bytes > max_bytes) and _safe_non_symlink_chain(logs_path, logs_path):
+            active = Path(active_session_dir).resolve() if active_session_dir else None
+            for _, session, files in _prune_candidates(logs_path, active):
                 if not clear_old and total_bytes <= max_bytes:
                     break
                 try:
-                    if kind == 'dir':
-                        shutil.rmtree(target, ignore_errors=False)
+                    if session is not None and (not _safe_non_symlink_chain(session, session)
+                            or set(session.iterdir()) != {path for path, _ in files}):
+                        continue
+                    for path, original in files:
+                        if not _safe_non_symlink_chain(logs_path, path):
+                            break
+                        current = path.stat(follow_symlinks=False)
+                        if not _ordinary_file(current) or not os.path.samestat(original, current):
+                            break
+                        path.unlink()
+                        total_bytes -= original.st_size
+                        pruned += 1
                     else:
-                        target.unlink()
-                    total_bytes = max(0, total_bytes - sz)
-                    pruned += cnt
+                        if session is not None:
+                            session.rmdir()
                 except OSError:
                     continue
-            if clear_old:
-                for name in ('ai-index.log', 'winui.log'):
-                    fp = logs_path / name
-                    if fp.is_file() and not fp.is_symlink():
-                        try:
-                            cur = fp.stat().st_size
-                            if cur > 16384:
-                                _trim_file_keep_newest(fp, 16384)
-                        except OSError:
-                            pass
-            elif total_bytes > max_bytes:
-                per_file_cap = max(65536, max_bytes // 4)
-                for name in ('ai-index.log', 'winui.log'):
-                    if total_bytes <= max_bytes:
-                        break
-                    fp = logs_path / name
-                    if fp.is_file() and not fp.is_symlink():
-                        reduced = _trim_file_keep_newest(fp, per_file_cap)
-                        total_bytes = max(0, total_bytes - reduced)
-        remaining_files = _walk_ordinary_files(logs_path)
-        remaining_total = sum(sz for _, sz, _ in remaining_files)
-    return {'total_bytes': remaining_total, 'pruned_files': pruned, 'max_log_mb': limit_mb}
+            cap = 16384 if clear_old else max(65536, max_bytes // 4)
+            for name in ('ai-index.log', 'winui.log'):
+                if not clear_old and total_bytes <= max_bytes:
+                    break
+                total_bytes -= _trim_file_keep_newest(logs_path / name, cap)
+            total_bytes = sum(sz for _, sz, _ in _walk_ordinary_files(logs_path))
+    return {'total_bytes': total_bytes, 'pruned_files': pruned, 'max_log_mb': limit_mb}
 
 
 def list_logs(logs_dir, *, active_session_dir=None, limit=40):
     logs_path = Path(logs_dir)
-    if not logs_path.exists() or logs_path.is_symlink() or not logs_path.is_dir():
-        return {'total_bytes': 0, 'files': []}
-    resolved_root = logs_path.resolve()
     active_resolved = Path(active_session_dir).resolve() if active_session_dir else None
     all_files = _walk_ordinary_files(logs_path)
     total_bytes = sum(sz for _, sz, _ in all_files)
@@ -255,15 +272,8 @@ def list_logs(logs_dir, *, active_session_dir=None, limit=40):
     for fp, sz, mt in all_files:
         if fp.suffix.lower() != '.log':
             continue
-        try:
-            rel = fp.resolve().relative_to(resolved_root).as_posix()
-        except (OSError, ValueError):
-            continue
-        is_active = False
-        if active_resolved is not None:
-            with suppress(OSError, ValueError):
-                fp.resolve().relative_to(active_resolved)
-                is_active = True
+        rel = fp.relative_to(logs_path).as_posix()
+        is_active = active_resolved is not None and fp.absolute().is_relative_to(active_resolved)
         modified_iso = datetime.fromtimestamp(mt, tz=timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M:%S')
         entries.append((mt, {
             'id': rel,
@@ -285,22 +295,23 @@ def read_log_tail(logs_dir, file_id, max_bytes=DEFAULT_READ_BYTES):
     if type(max_bytes) is not int or not 1024 <= max_bytes <= MAX_READ_BYTES:
         raise ValueError('Invalid log read byte limit')
     logs_path = Path(logs_dir)
-    if not logs_path.exists() or logs_path.is_symlink() or not logs_path.is_dir():
+    if not _safe_non_symlink_chain(logs_path, logs_path):
         raise FileNotFoundError('Log directory missing')
     resolved_root = logs_path.resolve()
     target = logs_path.joinpath(*file_id.split('/'))
-    if not _safe_non_symlink_chain(logs_path, target):
+    if not _safe_non_symlink_chain(logs_path, target, missing=True):
         raise ValueError('Unsafe log path')
     try:
         resolved_target = target.resolve(strict=True)
         resolved_target.relative_to(resolved_root)
     except (OSError, ValueError) as exc:
         raise FileNotFoundError('Log file not found') from exc
-    if not resolved_target.is_file():
-        raise FileNotFoundError('Log file not found')
-    size = resolved_target.stat().st_size
-    read_len = min(size, max_bytes)
     with resolved_target.open('rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not _ordinary_file(info):
+            raise ValueError('Unsafe log path')
+        size = info.st_size
+        read_len = min(size, max_bytes)
         if size > read_len:
             stream.seek(size - read_len)
         raw = stream.read(read_len)

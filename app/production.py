@@ -71,8 +71,9 @@ class ProductionCatalog(Catalog):
                 if 'items' in tables and 'production_marker' not in tables:
                     raise ValueError('Use a separate production database, not the demo database')
         super().__init__(path,supported_schema=3)
+        self._guard = threading.Lock()
         self.index = LibraryIndex(path, writer_fence=self.writer_fence)
-        self.terms = TermRelations(self.connect)
+        self.terms = TermRelations(self.connect, guard=self._guard)
         with self.connect() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS production_marker(version INTEGER);
@@ -93,7 +94,6 @@ class ProductionCatalog(Catalog):
                 UPDATE scan_jobs SET state='interrupted',error='Restart the scan to resume safely'
                     WHERE state IN ('running','cancelling');
             ''')
-        self._guard = threading.Lock()
         import secrets
         self._history_generation = secrets.token_hex(16)
         self._history_requires_generation = False
@@ -133,7 +133,10 @@ class ProductionCatalog(Catalog):
             if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) and database == 'main':
                 if table in ('page_snapshots', 'page_entries', 'page_heads'):
                     page_changed = True
-                elif table not in ('view_history', 'reader_progress', 'scan_jobs'):
+                elif table == 'view_history':
+                    if action == sqlite3.SQLITE_DELETE:
+                        changed = True
+                elif table not in ('reader_progress', 'scan_jobs'):
                     changed = True
             return sqlite3.SQLITE_OK
         fenced=ConnectionWriteFence(self.writer_fence,observe)
@@ -378,7 +381,9 @@ class ProductionCatalog(Catalog):
                 count=db.execute(f'SELECT count(*) FROM items WHERE id IN ({marks})',ids).fetchone()[0]
                 if count!=len(set(ids)):raise KeyError('Some items no longer exist')
                 if shelf_ids is not None:ShelfStore.replace_in_transaction(db,'item',ids,shelf_ids)
-                if 'shelf' in changes:ShelfStore.scalar_in_transaction(db,'item',ids,changes['shelf'])
+                if 'shelf' in changes:
+                    changes['shelf']=changes['shelf'].strip()
+                    ShelfStore.scalar_in_transaction(db,'item',ids,changes['shelf'])
                 if changes:
                     assignments=','.join(f'{key}=?' for key in changes)
                     db.execute(f'UPDATE items SET {assignments} WHERE id IN ({marks})',list(changes.values())+ids)
@@ -414,7 +419,7 @@ class ProductionCatalog(Catalog):
         if item_ids is not None and (not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 256 or
                 any(type(value) is not int or not 1 <= value <= 9223372036854775807 for value in item_ids) or len(set(item_ids)) != len(item_ids)):
             raise ValueError('Invalid history item IDs')
-        with self._guard, self._result_generation_lock:
+        with self._guard:
             if type(generation) is not str or generation != self._history_generation:
                 raise HistoryChanged('History generation changed')
             with self.connect() as db:
@@ -423,8 +428,9 @@ class ProductionCatalog(Catalog):
                     removed = db.execute('DELETE FROM view_history').rowcount
                 else:
                     removed = db.execute('DELETE FROM view_history WHERE item_id IN (' + ','.join('?' for _ in item_ids) + ')', item_ids).rowcount
-            # Keep commit + invalidation indivisible to frozen history readers.
-            self._result_generation += 1
+            if not removed:
+                with self._result_generation_lock:
+                    self._result_generation += 1
             self._history_generation = secrets.token_hex(16)
             self._history_requires_generation = True
             return {'removed': removed, 'generation': self._history_generation}
@@ -508,15 +514,22 @@ class ProductionCatalog(Catalog):
         with self._guard:
             self._require_idle()
             with self.connect() as db:
-                ShelfStore.scalar_in_transaction(db,'root',[root_id],shelf)
-                if not db.execute('UPDATE library_roots SET default_shelf=? WHERE id=? AND enabled=1',(shelf,root_id)).rowcount:
+                db.execute('BEGIN IMMEDIATE')
+                row=db.execute('SELECT excludes_json FROM library_roots WHERE id=? AND enabled=1',(root_id,)).fetchone()
+                if row is None:
                     raise ValueError('Unknown registered root')
+                excludes=tuple(json.loads(row['excludes_json']))
+                ShelfStore.scalar_in_transaction(db,'root',[root_id],shelf)
                 changed=0
                 if fill_unset and shelf:
-                    targets=[r[0] for r in db.execute("SELECT m.item_id FROM item_locations m JOIN library_locations l ON l.id=m.location_id JOIN items i ON i.id=m.item_id WHERE l.root_id=? AND l.status='present' AND i.shelf=''",(root_id,))]
+                    matcher=_exclude_matcher(excludes)
+                    targets=[r['id'] for r in db.execute(
+                        "SELECT i.id,l.relative_path FROM items i JOIN item_locations m ON m.item_id=i.id JOIN library_locations l ON l.id=m.location_id "
+                        "WHERE l.root_id=? AND l.status='present' AND i.shelf='' AND NOT EXISTS(SELECT 1 FROM item_shelves sm WHERE sm.item_id=i.id)",
+                        (root_id,))
+                        if matcher is None or not matcher(r['relative_path'])]
                     if targets:ShelfStore.scalar_in_transaction(db,'item',targets,shelf)
                     changed=len(targets)
-                    db.execute("UPDATE items SET shelf=? WHERE shelf='' AND id IN (SELECT m.item_id FROM item_locations m JOIN library_locations l ON l.id=m.location_id WHERE l.root_id=? AND l.status='present')",(shelf,root_id)).rowcount
         return {'default_shelf':shelf,'updated':changed}
 
     def unregister_root(self,root_id):
@@ -572,7 +585,7 @@ class ProductionCatalog(Catalog):
                     db.execute(f'DELETE FROM tag_proposals WHERE batch_id IN (SELECT id FROM tag_proposal_batches WHERE item_id IN ({item_subquery}))', (root_id,))
                 if 'tag_proposal_batches' in tables:
                     db.execute(f'DELETE FROM tag_proposal_batches WHERE item_id IN ({item_subquery})', (root_id,))
-                for table in ('ai_vectors','ai_video_frames','ai_source_contracts','ai_proposal_vectors','ai_page_vectors','ai_audio_segments','ai_audio_acoustics'):
+                for table in ('ai_vectors','ai_video_frames','ai_source_contracts','ai_skipped_items','ai_proposal_vectors','ai_page_vectors','ai_audio_segments','ai_audio_acoustics','ai_audio_direct_windows','ai_audio_direct_sources','ai_video_direct_windows','ai_video_direct_sources'):
                     if table in tables:
                         db.execute(f'DELETE FROM {table} WHERE item_id IN ({item_subquery})', (root_id,))
                 db.execute(f'DELETE FROM reader_progress WHERE item_id IN ({item_subquery})', (root_id,))

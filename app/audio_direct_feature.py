@@ -96,7 +96,7 @@ class AudioDirectFeature:
 
     def _search(self,query,source_kind,options):
         if not isinstance(query,str) or not 1<=len(query.strip())<=4096:raise ValueError('Invalid audio query')
-        allowed={'view','root_id','root_ids','shelf','shelf_ids'}
+        allowed={'view','root_id','root_ids','shelf','shelf_ids','tag'}
         if set(options)-allowed-{'page','limit','cancelled','result_sink'}:raise ValueError('Invalid audio search options')
         self.catalog.search(kind=source_kind,limit=1,**{name:value for name,value in options.items() if name in allowed})
         return self._ensure().search(query,source_kind=source_kind,**options)

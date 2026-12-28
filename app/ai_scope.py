@@ -1,6 +1,6 @@
 """Explicit registered-library scope; no paths, SQL, or model-space changes."""
 from library_index import TYPES
-from media_filters import CANONICAL_KINDS,QUERY_KINDS,kind_clause,normalize_tag_filter,parse_kinds,tag_clause
+from media_filters import CANONICAL_KINDS,CANONICAL_QUERY_KINDS,QUERY_KINDS,kind_clause,normalize_tag_filter,parse_kinds,tag_clause
 from shelves import shelf_clause
 
 MAX_ROOTS = 256
@@ -22,9 +22,10 @@ def validate_scope(value):
         parsed_kinds = set(parse_kinds(raw_kind))
     except ValueError as error:
         raise ValueError('Invalid scope kind') from error
-    kind = ','.join(k for k in CANONICAL_KINDS if k in parsed_kinds)
-    if len(parsed_kinds) == len(CANONICAL_KINDS):
+    if parsed_kinds >= set(CANONICAL_KINDS) or parsed_kinds >= set(TYPES):
         kind = ''
+    else:
+        kind = ','.join(k for k in CANONICAL_QUERY_KINDS if k in parsed_kinds)
     if shelf is not None and (not isinstance(shelf, str) or len(shelf) > 80):
         raise ValueError('Invalid scope shelf')
     shelf_clause(shelf,value.get('shelf_ids'))

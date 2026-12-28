@@ -61,7 +61,7 @@ public sealed record PageBatchStatus(string JobId,string Profile,string State,in
                 var status=TagReviewProtocol.Text(b,"state",16);var count=b.GetProperty("total").GetInt32();
                 var done=b.GetProperty("processed").GetInt32();var saved=b.GetProperty("indexed").GetInt32();var cached=b.GetProperty("reused").GetInt32();
                 if(item<1||!TagReviewProtocol.IsRevision(rev)||count is <1 or >16||done<0||done>count||cached<0||cached>done
-                    ||saved!=(status=="complete"?count:0)||status=="complete"&&done!=count
+                    ||(status=="complete"?(saved<0||saved>count||done!=count):saved!=0)
                     ||status is not ("pending" or "running" or "complete" or "cancelled" or "failed"))throw new InvalidDataException(AppText.L("本の処理範囲が無効です。", "Invalid book processing range."));
                 books.Add(new(item,rev,status,count,done,saved,cached,ErrorText(b)));
             }

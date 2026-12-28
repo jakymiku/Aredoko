@@ -15,7 +15,6 @@ import sys
 import threading
 import time
 import traceback
-import warnings
 import native_accel
 from ai_process import AIUnavailable, MAX_AI_IMAGE_PIXELS, prepare_rgb_image
 from ai_profiles import DEFAULT_PROFILE
@@ -42,6 +41,7 @@ from audio_acoustics import AudioAcousticVectors, SCHEMA as AUDIO_ACOUSTIC_SCHEM
 
 MAX_ITEMS=1_000_000
 ROW_BATCH_SIZE=256
+_SINGLE_ROOT_KEYSET_THRESHOLD=5000
 PROGRESS_INTERVAL=16
 # Input preprocessing is independent of the embedding model/vector space. Old
 # text vectors stay reusable; images/video need one explicit rebuild after the
@@ -88,20 +88,19 @@ def _classify_prepare_failure(src):
         return 'decode_failed', '画像データを読み込めませんでした'
     if len(src) > 8 * 1024 * 1024:
         return 'image_too_large', '画像ファイルサイズ（8MB）を超えています'
+    # Never mutate process-global PIL.Image.MAX_IMAGE_PIXELS across worker threads.
+    if native_accel.available():
+        dims = native_accel.probe_image(src)
+        if dims is not None and dims[0] * dims[1] > MAX_AI_IMAGE_PIXELS:
+            return 'image_too_large', f'画像の画素数（{dims[0]}x{dims[1]}）が上限（64MP）を超えています'
     try:
         from PIL import Image
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', Image.DecompressionBombWarning)
-            prev_max = Image.MAX_IMAGE_PIXELS
-            try:
-                Image.MAX_IMAGE_PIXELS = None
-                with Image.open(io.BytesIO(src)) as im:
-                    if im.width * im.height > MAX_AI_IMAGE_PIXELS:
-                        return 'image_too_large', f'画像の画素数（{im.width}x{im.height}）が上限（64MP）を超えています'
-            finally:
-                Image.MAX_IMAGE_PIXELS = prev_max
-    except Exception:
-        pass
+        with Image.open(io.BytesIO(src)) as im:
+            if im.width * im.height > MAX_AI_IMAGE_PIXELS:
+                return 'image_too_large', f'画像の画素数（{im.width}x{im.height}）が上限（64MP）を超えています'
+    except Exception as error:
+        if type(error).__name__ in ('DecompressionBombError', 'DecompressionBombWarning'):
+            return 'image_too_large', '画像の画素数が上限（64MP）を超えています'
     return 'decode_failed', '画像のデコードに失敗しました（破損または非対応形式）'
 
 
@@ -331,7 +330,7 @@ class VectorStore:
         scores,video_hits,page_hits,audio_hits=self.scores_with_content(rows,query,source,page_scores,audio_scores=audio_scores)
         # Keep the whole-pool oracle available; streaming callers fuse only once.
         return fuse_modalities(scores,ranking),video_hits,page_hits
-    def scores_with_content(self,rows,query,source="all",page_scores=None,*,query_frames=None,origin_hits=None,audio_scores=None):
+    def scores_with_content(self,rows,query,source="all",page_scores=None,*,query_frames=None,origin_hits=None,audio_scores=None,revisions=None,page_origin_hits=None):
         """Raw modality scores with exactly the existing normalization/dot order."""
         if query_frames is not None and len(query_frames)>0:
             active_frames=[(ms,normalized(v,self.dimension)) for ms,v in query_frames]
@@ -339,7 +338,7 @@ class VectorStore:
         else:
             active_frames=[(0,normalized(query,self.dimension))]
             is_multi=False
-        eligible={row['id']:revision(row) for row in rows}
+        eligible=revisions if revisions is not None else {row['id']:revision(row) for row in rows}
         video_ids={row['id'] for row in rows if row.get('kind')=='video'}
         scores={}
         video_hits={}
@@ -354,9 +353,15 @@ class VectorStore:
         with self.connect() as db:
             for offset in range(0,len(ids),ROW_BATCH_SIZE):
                 batch=ids[offset:offset+ROW_BATCH_SIZE]
-                sql='SELECT * FROM ai_vectors WHERE item_id IN ('+','.join('?' for _ in batch)+')'
-                for item_id,rev,mode,data in db.execute(sql,batch):
-                    if mode not in self.profile.modalities or eligible.get(item_id)!=rev or source!='all' and mode!=source: continue
+                marks=','.join('?' for _ in batch)
+                if source!='all':
+                    sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+') AND modality=?'
+                    qparams=batch+[source]
+                else:
+                    sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+')'
+                    qparams=batch
+                for item_id,rev,mode,data in db.execute(sql,qparams):
+                    if mode not in self.profile.modalities or eligible.get(item_id)!=rev: continue
                     if use_native:
                         if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
                         raw=bytes(data)
@@ -383,36 +388,38 @@ class VectorStore:
                         score=sum(map(operator.mul,active_frames[0][1],vec))
                         scores.setdefault(item_id,{})[mode]=score
                         if origin_hits is not None and mode=='cover':origin_hits[item_id]=active_frames[0][0]
-                if source in ('all','cover') and 'cover' in self.profile.modalities:
-                    vsql='SELECT item_id,revision,at_ms,vector FROM ai_video_frames WHERE item_id IN ('+','.join('?' for _ in batch)+') ORDER BY item_id,at_ms'
-                    for item_id,rev,at_ms,data in db.execute(vsql,batch):
-                        if eligible.get(item_id)!=rev:continue
-                        if not (isinstance(at_ms,int) and 0<=at_ms<=86_400_000):continue
-                        if use_native:
-                            if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
-                            vf_meta.append((item_id,at_ms));vf_chunks.append(bytes(data))
-                            continue
-                        try:
-                            vec=array('f');vec.frombytes(data)
-                        except (ValueError,TypeError):continue
-                        if len(vec)!=dim: continue
-                        sq=sum(map(operator.mul,vec,vec))
-                        if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
-                        if is_multi:
-                            for orig_ms,orig_vec in active_frames:
-                                score=sum(map(operator.mul,orig_vec,vec))
+                if video_ids and source in ('all','cover') and 'cover' in self.profile.modalities:
+                    vbatch=[iid for iid in batch if iid in video_ids]
+                    if vbatch:
+                        vsql='SELECT item_id,revision,at_ms,vector FROM ai_video_frames WHERE item_id IN ('+','.join('?' for _ in vbatch)+') ORDER BY item_id,at_ms'
+                        for item_id,rev,at_ms,data in db.execute(vsql,vbatch):
+                            if eligible.get(item_id)!=rev:continue
+                            if not (isinstance(at_ms,int) and 0<=at_ms<=86_400_000):continue
+                            if use_native:
+                                if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
+                                vf_meta.append((item_id,at_ms));vf_chunks.append(bytes(data))
+                                continue
+                            try:
+                                vec=array('f');vec.frombytes(data)
+                            except (ValueError,TypeError):continue
+                            if len(vec)!=dim: continue
+                            sq=sum(map(operator.mul,vec,vec))
+                            if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
+                            if is_multi:
+                                for orig_ms,orig_vec in active_frames:
+                                    score=sum(map(operator.mul,orig_vec,vec))
+                                    prev=scores.get(item_id,{}).get('cover')
+                                    if prev is None or score>prev or (score==prev and item_id not in video_hits):
+                                        scores.setdefault(item_id,{})['cover']=score
+                                        video_hits[item_id]=at_ms
+                                        if origin_hits is not None:origin_hits[item_id]=orig_ms
+                            else:
+                                score=sum(map(operator.mul,active_frames[0][1],vec))
                                 prev=scores.get(item_id,{}).get('cover')
                                 if prev is None or score>prev or (score==prev and item_id not in video_hits):
                                     scores.setdefault(item_id,{})['cover']=score
                                     video_hits[item_id]=at_ms
-                                    if origin_hits is not None:origin_hits[item_id]=orig_ms
-                        else:
-                            score=sum(map(operator.mul,active_frames[0][1],vec))
-                            prev=scores.get(item_id,{}).get('cover')
-                            if prev is None or score>prev or (score==prev and item_id not in video_hits):
-                                scores.setdefault(item_id,{})['cover']=score
-                                video_hits[item_id]=at_ms
-                                if origin_hits is not None:origin_hits[item_id]=active_frames[0][0]
+                                    if origin_hits is not None:origin_hits[item_id]=active_frames[0][0]
         if use_native:
             query_vecs=[v for _,v in active_frames] if is_multi else [active_frames[0][1]]
             if single_meta:
@@ -447,6 +454,8 @@ class VectorStore:
                     scores.setdefault(item_id,{})['cover']=score
                     page_hits[item_id]=evidence
                     video_hits.pop(item_id,None)
+                    if origin_hits is not None and page_origin_hits is not None and item_id in page_origin_hits:
+                        origin_hits[item_id]=page_origin_hits[item_id]
         audio_hits={}
         if source in ('all','text') and audio_scores:
             for item_id,(score,evidence) in audio_scores.items():
@@ -571,12 +580,22 @@ class AISearch:
         where=["l.status='present'",'r.enabled=1',*scoped_where]
         clauses,parameters=kind_clause(kind);where.extend(clauses);values.extend(parameters)
         where.extend({'favorites':['i.favorite=1'],'unreviewed':['i.reviewed=0'],'shelf':["i.shelf<>''"],'all':[]}[view])
-        # Multiple root indexes can make SQLite repeatedly sort the whole
-        # selected population for each 256-row page. Pin the ID-range driver
-        # for multi-root keyset reads; keep the selective single-root plan.
-        join=self.catalog.JOIN+'JOIN library_roots r ON r.id=l.root_id '
-        if scope is not None and scope['root_ids'] is not None and len(scope['root_ids']) > 1:
-            join=join.replace(' JOIN ',' CROSS JOIN ')
+        # Choose join driver dynamically via a bounded covering-index probe:
+        # large or multi-root scopes use the ID-keyset driver (avoiding repeated
+        # temp B-tree sorts per 256-row page); small single roots use plain JOIN
+        # so SQLite's planner drives from the single root without a full ID scan.
+        roots=scope['root_ids'] if scope is not None else None
+        if roots is not None and len(roots)==1:
+            with self.catalog.connect() as db:
+                large_root=db.execute(
+                    "SELECT 1 FROM library_locations WHERE root_id=? AND status='present' LIMIT 1 OFFSET ?",
+                    (roots[0],_SINGLE_ROOT_KEYSET_THRESHOLD)).fetchone() is not None
+            if large_root:
+                join=(self.catalog.JOIN+'JOIN library_roots r ON r.id=l.root_id ').replace(' JOIN ',' CROSS JOIN ')
+            else:
+                join=self.catalog.JOIN+'JOIN library_roots r ON r.id=l.root_id '
+        else:
+            join=(self.catalog.JOIN+'JOIN library_roots r ON r.id=l.root_id ').replace(' JOIN ',' CROSS JOIN ')
         return scope,join,' AND '.join(where),values
 
     def _iter_rows(self,kind='',view='all',limit=MAX_ITEMS,scope=None,*,all_candidates=False,check=None):
@@ -940,6 +959,10 @@ class AISearch:
                 'resource_policy':self.resource_policy(),
                 'runtime_verification':runtime_verification_status(getattr(self.encoder,'python',None)) if available else {'state':'idle','files_done':0,'files_total':0,'bytes_done':0,'bytes_total':0,'elapsed_seconds':0.0,'slow':False,'error':''}}
     def start(self,limit=MAX_ITEMS,scope=None):
+        status,_=self.start_owned(limit=limit,scope=scope)
+        return status
+
+    def start_owned(self,limit=MAX_ITEMS,scope=None):
         if type(limit) is not int or not 1<=limit<=MAX_ITEMS: raise ValueError('Invalid index limit')
         scope=self._scope(scope)
         if not self.encoder.available: raise AIUnavailable('AI環境が未導入です。setup-ai.ps1を実行してください。')
@@ -955,9 +978,10 @@ class AISearch:
             scope=self._scope(scope)
             self.cancel.clear()
             self.store.save_state({'state':'running','processed':0,'total':total,'indexed':0,'skipped':0,'reused':0,'error':'','scope':scope})
-            self.worker=threading.Thread(target=self._build,args=(None,scope),kwargs={'upper_id':upper_id,'limit':total},daemon=True)
-            self.worker.start()
-            return self.status()
+            worker=threading.Thread(target=self._build,args=(None,scope),kwargs={'upper_id':upper_id,'limit':total},daemon=True)
+            self.worker=worker
+            worker.start()
+            return self.status(),worker
     def _build(self,ids,scope=None,initial_state=None,*,upper_id=0,limit=0):
         total_hint=len(ids) if ids is not None else (initial_state['total'] if initial_state is not None else limit)
         state=dict(initial_state) if initial_state is not None else {'state':'running','processed':0,'total':total_hint,'indexed':0,'skipped':0,'reused':0,'error':'','scope':scope}
@@ -1012,7 +1036,7 @@ class AISearch:
                             r for r in present_rows
                             if r['id'] in fresh_set
                             and r['id'] not in pending
-                            and not (want_all_pages and r['kind'] in ('book','archive') and r['id'] not in known_book_skips)
+                            and not (want_all_pages and r['kind'] in ('book','archive'))
                         ]
                         book_skip_only_rows=[
                             r for r in present_rows
@@ -1462,12 +1486,15 @@ class AISearch:
                 state['state']='cancelled' if self.cancel.is_set() else 'complete'
                 if state['state']=='complete':
                     state.pop('continuation',None)
-        except InterruptedError:
-            state['state']='cancelled' if self.cancel.is_set() else 'failed'
-            if not self.cancel.is_set():state['error']='索引を完了できませんでした。対象を確認してください。'
         except Exception as ex:
-            traceback.print_exc(file=sys.stderr); sys.stderr.flush()
-            state['state']='failed';state['error']='AI索引を作成できませんでした（'+type(ex).__name__+'）。ローカルログを確認してください。'
+            # close() interrupts a blocked encoder by killing its subprocess.
+            if self.cancel.is_set() and isinstance(ex,(InterruptedError,AIUnavailable)):
+                state['state']='cancelled';state['error']=''
+            elif isinstance(ex,InterruptedError):
+                state['state']='failed';state['error']='索引を完了できませんでした。対象を確認してください。'
+            else:
+                traceback.print_exc(file=sys.stderr); sys.stderr.flush()
+                state['state']='failed';state['error']='AI索引を作成できませんでした（'+type(ex).__name__+'）。ローカルログを確認してください。'
         finally:
             if io_pool is not None:
                 io_pool.shutdown(wait=True,cancel_futures=True)
@@ -1516,13 +1543,14 @@ class AISearch:
                     for aid,(ascore,aevid) in acoustic_scores.items():
                         if aid not in audio_scores or ascore>audio_scores[aid][0]:
                             audio_scores[aid]=(ascore,aevid)
-                    scores,video_hits,page_hits,audio_hits=self.store.scores_with_content(rows,query_vector,source,page_scores,audio_scores=audio_scores)
+                    revisions={row['id']:revision(row) for row in rows}
+                    scores,video_hits,page_hits,audio_hits=self.store.scores_with_content(rows,query_vector,source,page_scores,audio_scores=audio_scores,revisions=revisions)
                     for row in rows:
                         item=row['id']
                         if item not in scores:continue
                         hay=normalize(row['title'])+'\x1f'+normalize_tags(row['tags'])
                         hits=sum(word in hay for word in words)
-                        payload={'revision':revision(row),'literal_hits':hits,'literal_words':len(words)}
+                        payload={'revision':revisions[item],'literal_hits':hits,'literal_words':len(words)}
                         if item in video_hits:payload['video_match_ms']=video_hits[item]
                         if item in page_hits:payload['ai_page_match']=page_hits[item]
                         if item in audio_hits:
@@ -1532,8 +1560,7 @@ class AISearch:
                     indexed_total+=len(scores)
                     check()
                 spool.finalize(selected_policy)
-                def render_page(number):
-                    selected=spool.page(number,limit,literal_only=literal_only,group_threshold=group_threshold,result_group=result_group)
+                def build_page(selected):
                     with self.catalog._guard:
                         check()
                         current,evidence=self._search_page_rows(spool,selected,scope,check)
@@ -1560,7 +1587,10 @@ class AISearch:
                             'scope':scope,'literal_only':literal_only,'result_group':result_group,
                             'search_status':search_status,
                             'search_complete':True,'search_candidate_total':candidate_total,'indexed_total':indexed_total}
-                return render_page(page) if result_sink is None else result_sink(render_page)
+                if result_sink is None:
+                    return build_page(spool.page(page,limit,literal_only=literal_only,group_threshold=group_threshold,result_group=result_group))
+                with spool.open_page_stream(limit,literal_only=literal_only,group_threshold=group_threshold,result_group=result_group) as stream_page:
+                    return result_sink(lambda number:build_page(stream_page(number)))
         finally:
             self._last_activity=time.monotonic()
             self.inference.release()
@@ -1634,8 +1664,7 @@ class AISearch:
                         indexed_total+=len(scores)
                         check()
                     spool.finalize('max')
-                    def render_page(number):
-                        selected=spool.page(number,limit)
+                    def build_acoustic_page(selected):
                         with self.catalog._guard:
                             check()
                             current,payloads=self._search_page_rows(spool,selected,scope,check)
@@ -1651,9 +1680,12 @@ class AISearch:
                                 if 'origin_match_ms' in pl:row_dict['origin_match_ms']=pl['origin_match_ms']
                                 items.append(row_dict)
                             check()
-                        return {**result,'total':selected['total'],'page':number,'items':items,'similarity_status':'ready',
+                        return {**result,'total':selected['total'],'page':selected['page'],'items':items,'similarity_status':'ready',
                                 'search_complete':True,'search_candidate_total':candidate_total,'indexed_total':indexed_total,'index_limit':MAX_ITEMS}
-                    return render_page(page) if result_sink is None else result_sink(render_page)
+                    if result_sink is None:
+                        return build_acoustic_page(spool.page(page,limit))
+                    with spool.open_page_stream(limit) as stream_page:
+                        return result_sink(lambda number:build_acoustic_page(stream_page(number)))
                 if origin_page is not None:
                     query=None
                     try:
@@ -1731,12 +1763,29 @@ class AISearch:
                 for rows in self._search_batches(kind,view,scope,check,('image','book','archive','video'),item_id):
                     candidate_total+=len(rows)
                     origin_hits={} if track_origin_hits else None
-                    page_scores=self.pages.rank(rows,query,check=check) if include_pages else {}
-                    scores,video_hits,page_hits,_=self.store.scores_with_content(rows,query,'cover',page_scores=page_scores,query_frames=origin_frames,origin_hits=origin_hits)
+                    page_origin_hits={} if track_origin_hits else None
+                    if include_pages:
+                        if origin_frames and len(origin_frames)>1:
+                            page_scores={}
+                            for orig_ms,orig_vec in origin_frames:
+                                frame_pages=self.pages.rank(rows,orig_vec,check=check)
+                                for pid,(pscore,pevid) in frame_pages.items():
+                                    if pid not in page_scores or pscore>page_scores[pid][0]:
+                                        page_scores[pid]=(pscore,pevid)
+                                        if page_origin_hits is not None:page_origin_hits[pid]=orig_ms
+                        else:
+                            page_scores=self.pages.rank(rows,query,check=check)
+                            if page_origin_hits is not None and origin_frames:
+                                first_ms=origin_frames[0][0]
+                                for pid in page_scores:page_origin_hits[pid]=first_ms
+                    else:
+                        page_scores={}
+                    revisions={row['id']:revision(row) for row in rows}
+                    scores,video_hits,page_hits,_=self.store.scores_with_content(rows,query,'cover',page_scores=page_scores,query_frames=origin_frames,origin_hits=origin_hits,revisions=revisions,page_origin_hits=page_origin_hits)
                     for row in rows:
                         rid=row['id']
                         if rid in scores:
-                            pl={'revision':revision(row)}
+                            pl={'revision':revisions[rid]}
                             if rid in video_hits:pl['video_match_ms']=video_hits[rid]
                             if rid in page_hits:pl['ai_page_match']=page_hits[rid]
                             if origin_hits is not None and rid in origin_hits:pl['origin_match_ms']=origin_hits[rid]
@@ -1744,8 +1793,7 @@ class AISearch:
                     indexed_total+=len(scores)
                     check()
                 spool.finalize('max')
-                def render_page(number):
-                    selected=spool.page(number,limit)
+                def build_similar_page(selected):
                     with self.catalog._guard:
                         check()
                         current,payloads=self._search_page_rows(spool,selected,scope,check)
@@ -1762,9 +1810,12 @@ class AISearch:
                             if 'origin_match_ms' in pl:row_dict['origin_match_ms']=pl['origin_match_ms']
                             items.append(row_dict)
                         check()
-                    return {**result,'total':selected['total'],'page':number,'items':items,'similarity_status':'ready',
+                    return {**result,'total':selected['total'],'page':selected['page'],'items':items,'similarity_status':'ready',
                             'search_complete':True,'search_candidate_total':candidate_total,'indexed_total':indexed_total,'index_limit':MAX_ITEMS}
-                return render_page(page) if result_sink is None else result_sink(render_page)
+                if result_sink is None:
+                    return build_similar_page(spool.page(page,limit))
+                with spool.open_page_stream(limit) as stream_page:
+                    return result_sink(lambda number:build_similar_page(stream_page(number)))
         finally:
             self.inference.release()
 
@@ -1802,6 +1853,9 @@ class AISearch:
             self._idle_wake.set()
         if self._idle_thread and self._idle_thread is not threading.current_thread():
             self._idle_thread.join()
+        # Unblock any in-flight worker encode before joining the thread so
+        # shutdown never stalls up to 300s waiting on a busy child process.
+        self.encoder.close()
         if self.worker and self.worker.is_alive():
             self.worker.join()
         with self.inference:

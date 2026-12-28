@@ -265,7 +265,7 @@ internal sealed class Bootstrap : Form
         var downloading=arguments.StartsWith("--fetch ",StringComparison.Ordinal);
         using(var child=new Process())
         {
-            child.StartInfo=new ProcessStartInfo(executable,arguments) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=root};
+            child.StartInfo=new ProcessStartInfo(executable,arguments) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8,WorkingDirectory=root};
             child.StartInfo.EnvironmentVariables.Remove("PYTHONHOME");child.StartInfo.EnvironmentVariables.Remove("PYTHONPATH");
             child.StartInfo.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"]="1";
             child.StartInfo.EnvironmentVariables["PYTHONUTF8"]="1";
@@ -304,6 +304,7 @@ internal sealed class Bootstrap : Form
                 }
             }
             if(!child.HasExited)child.WaitForExit(2000);
+            if(child.HasExited)child.WaitForExit();
             if(cancelRequested)throw new OperationCanceledException();
             if(child.ExitCode!=0)throw new IOException(L(operation+"に失敗しました。ログを確認してください。",operation+" failed. Please check the log."));
         }

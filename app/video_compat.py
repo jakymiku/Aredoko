@@ -41,6 +41,7 @@ class VideoCompatCache:
         self.lock = threading.Lock()
         self.cache: OrderedDict[tuple[int, str], _Entry] = OrderedDict()
         self.jobs: dict[tuple[int, str], _Job] = {}
+        self._procs: set[subprocess.Popen] = set()
         self.total_bytes = 0
         self.closed = False
         self.directory: tempfile.TemporaryDirectory | None = None
@@ -48,10 +49,18 @@ class VideoCompatCache:
     def close(self):
         with self.lock:
             self.closed = True
+            procs = list(self._procs)
             self.cache.clear()
             self.total_bytes = 0
             directory = self.directory
             self.directory = None
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
         if directory is not None:
             directory.cleanup()
 
@@ -91,11 +100,18 @@ class VideoCompatCache:
             '-c:a', 'aac', '-b:a', '128k',
             '-threads', '2', '-movflags', '+faststart', '-f', 'mp4', str(part_path),
         ]
+        proc = None
         try:
             proc = subprocess.Popen(
                 args, stdin=source_handle, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 shell=False, env=env, creationflags=flags,
             )
+            with self.lock:
+                if self.closed:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise PreviewUnavailable('Compat cache closed')
+                self._procs.add(proc)
             try:
                 rc = proc.wait(timeout=TRANSCODE_TIMEOUT)
             except subprocess.TimeoutExpired as err:
@@ -110,11 +126,21 @@ class VideoCompatCache:
             os.replace(part_path, target_path)
             return size
         except BaseException:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 part_path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
+        finally:
+            if proc is not None:
+                with self.lock:
+                    self._procs.discard(proc)
 
     def manifest(self, item_id: int) -> dict:
         revision = self.previews.video_compat_revision(item_id)
@@ -140,6 +166,8 @@ class VideoCompatCache:
             return {'item_id': item_id, 'size_bytes': job.entry.size_bytes, 'mime': 'video/mp4', 'revision': revision}
 
         entry: _Entry | None = None
+        out_path: Path | None = None
+        published = False
         try:
             with self.lock:
                 out_dir = self._ensure_dir()
@@ -148,12 +176,10 @@ class VideoCompatCache:
                 size_bytes = self._transcode(handle, out_path)
             # Revalidate live catalog state before publishing derived stream
             if self.previews.video_compat_revision(item_id) != revision:
-                out_path.unlink(missing_ok=True)
                 raise ReaderChanged('Video changed during compat preparation')
             entry = _Entry(out_path, size_bytes)
             with self.lock:
                 if self.closed:
-                    out_path.unlink(missing_ok=True)
                     raise PreviewUnavailable('Compat cache closed')
                 old = self.cache.pop(key, None)
                 if old is not None:
@@ -164,6 +190,7 @@ class VideoCompatCache:
                         pass
                 self.cache[key] = entry
                 self.total_bytes += size_bytes
+                published = True
                 self._evict_to_budget_locked()
             job.entry = entry
             return {'item_id': item_id, 'size_bytes': entry.size_bytes, 'mime': 'video/mp4', 'revision': revision}
@@ -171,6 +198,11 @@ class VideoCompatCache:
             job.error = err
             raise
         finally:
+            if not published and out_path is not None:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             job.ready.set()
             with self.lock:
                 if self.jobs.get(key) is job:
@@ -194,9 +226,12 @@ class VideoCompatCache:
             size_bytes = entry.size_bytes
         if start >= size_bytes or end >= size_bytes:
             raise VideoRangeUnsatisfiable(size_bytes)
-        with path.open('rb') as stream:
-            stream.seek(start)
-            data = stream.read(end - start + 1)
+        try:
+            with path.open('rb') as stream:
+                stream.seek(start)
+                data = stream.read(end - start + 1)
+        except FileNotFoundError as err:
+            raise ReaderChanged('Compat stream expired; reopen') from err
         if len(data) != end - start + 1:
             raise ReaderChanged('Compat video stream truncated')
         return data, 'video/mp4', size_bytes

@@ -58,6 +58,8 @@ class Decoder:
             self.source_size = (width, height)
             scale = 1.0 if original_size else min(1.0, VIEWER_MAX_EDGE / max(width, height))
             self.width, self.height = max(1, round(width * scale)), max(1, round(height * scale))
+            if self.width * self.height * 4 > MAX_BATCH_BYTES:
+                raise AnimationUnavailable('Image dimensions exceed limit')
             self.index = self.cycle = self.sequence = 0
             self.advance = False
             self.done = False

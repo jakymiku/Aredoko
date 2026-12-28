@@ -321,7 +321,8 @@ class AIEnvironmentJobs:
                 if isinstance(info,dict) and info.get('cache_required') is False:
                     self._remember(info['root'],info['manifest_sha256'])
                 self._phase('saving','設定を保存しています。')
-                result=self.preferences.select(runtime_root=str(environment),models_root=str(model_collection),model_target=target_model.to_dict(),consent=True,
+                runtime_expected=info['manifest_sha256'] if isinstance(info,dict) and isinstance(info.get('manifest_sha256'),str) else None
+                result=self.preferences.select(runtime_root=str(environment),runtime_expected=runtime_expected,models_root=str(model_collection),model_target=target_model.to_dict(),consent=True,
                     cancelled=self.cancelled.is_set,progress=self._progress,publish=self._publish)
                 with self.lock:self.value.update(state='complete',stage='complete',result={'selection':result,'probe':proof,'target':target},message='実推論の確認と設定保存が完了しました。Aredokoを再起動して反映してください。')
         except Exception as error:

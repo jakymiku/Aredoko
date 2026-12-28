@@ -17,11 +17,14 @@ def run_scan_ai(ai, profiles, catalog, target_roots, cancelled, progress):
     # Preserve kind/shelf restrictions, narrowing roots without saving settings.
     scope={**scope,'root_ids':sorted(allowed)}
     if cancelled():return {'state':'cancelled','processed':0,'total':0}
-    # Capture worker identity under the service's existing reentrant guard. A
-    # later independently started index must never be observed/cancelled as ours.
-    started=ai.start(scope=scope)
-    with ai.guard:
-        worker=ai.worker
+    # Capture worker identity atomically under the service's guard. A later
+    # independently started index must never be observed/cancelled as ours.
+    if hasattr(ai,'start_owned'):
+        started,worker=ai.start_owned(scope=scope)
+    else:
+        started=ai.start(scope=scope)
+        with ai.guard:
+            worker=ai.worker
     if worker is None:return started
     while True:
         with ai.guard:

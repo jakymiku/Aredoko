@@ -246,7 +246,7 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
             {
                 var currentTarget=pendingPage??targetPage;
                 var nextAnchor=ReaderSpreadPolicy.Move(currentTarget,loadingBook.PageCount,mode,direction,ViewerOptions.Value.LoopBookPages);
-                if(nextAnchor!=currentTarget)
+                if(nextAnchor!=currentTarget&&nextAnchor>=0&&nextAnchor<loadingBook.PageCount)
                 {
                     allowProgressSave=true;
                     pendingPage=nextAnchor;

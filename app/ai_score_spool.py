@@ -154,14 +154,27 @@ class ScoreSpool:
         if policy == 'mean-rrf':
             for mode, *_ in pools:
                 position = 0
+                pending_updates = []
                 for value, count in self._records('SELECT value,count(*) FROM scores WHERE mode=? GROUP BY value ORDER BY value DESC', (mode,)):
                     tied_position = ((position + 1) + (position + count)) / 2
                     contribution = weights[mode] / (RRF_K + tied_position)
-                    with self._operation():
-                        self._db.execute('UPDATE scores SET contribution=? WHERE mode=? AND value=?',
-                                         (contribution.hex(), mode, value))
+                    pending_updates.append((contribution.hex(), mode, value))
+                    if len(pending_updates) >= 2048:
+                        with self._operation():
+                            self._db.executemany('UPDATE scores SET contribution=? WHERE mode=? AND value=?', pending_updates)
+                        pending_updates.clear()
                     position += count
-        current = None; modes = []
+                if pending_updates:
+                    with self._operation():
+                        self._db.executemany('UPDATE scores SET contribution=? WHERE mode=? AND value=?', pending_updates)
+        current = None; modes = []; pending_results = []
+
+        def flush_results():
+            if not pending_results:
+                return
+            with self._operation():
+                self._db.executemany('INSERT INTO results VALUES(?,?,?)', pending_results)
+            pending_results.clear()
 
         def publish(item, entries):
             if item is None: return
@@ -174,14 +187,16 @@ class ScoreSpool:
                 for _, _, _, contribution in entries: score += float.fromhex(contribution)
                 denominator = sum(weights[mode] for mode, _, _, _ in sorted(entries, key=lambda entry: entry[1]))
                 score = score / denominator if denominator > 0 else 0.
-            with self._operation():
-                self._db.execute('INSERT INTO results VALUES(?,?,?)', (item, score, score.hex()))
+            pending_results.append((item, score, score.hex()))
+            if len(pending_results) >= 2048:
+                flush_results()
 
         for item, mode, ordinal, exact, contribution in self._records('SELECT item_id,mode,ordinal,exact,contribution FROM scores ORDER BY item_id,mode'):
             if current != item:
                 publish(current, modes); current = item; modes = []
             modes.append((mode, ordinal, exact, contribution))
         publish(current, modes)
+        flush_results()
         with self._operation(): self._db.commit()
         self._policy = policy
 
@@ -190,14 +205,10 @@ class ScoreSpool:
         for item, exact in self._records('SELECT item_id,exact FROM results ORDER BY value DESC,item_id'):
             yield item, float.fromhex(exact)
 
-    def page(self, page=0, limit=60, *, literal_only=False, group_threshold=None, result_group='all'):
+    def _page_plan(self, *, literal_only=False, group_threshold=None, result_group='all'):
         if self._policy is None: raise ScoreSpoolError('Scores not finalized')
-        if type(page) is not int or page < 0 or type(limit) is not int or not 1 <= limit <= 120:
-            raise ValueError('Invalid paging')
         if type(literal_only) is not bool or result_group not in ('all', 'leading', 'other'):
             raise ValueError('Invalid result filter')
-        # No unbounded Python integer may overflow SQLite's OFFSET parameter.
-        offset = page * limit
         score_kind = 'reciprocal-rank' if self._policy == 'mean-rrf' else 'cosine'
         clause = ' WHERE c.literal_hits=c.literal_words' if literal_only else ''
         join = ' FROM results r JOIN candidates c ON c.item_id=r.item_id'
@@ -215,6 +226,47 @@ class ScoreSpool:
             clause += (' AND ' if clause else ' WHERE ') + ('0=1' if cut is None else 'r.value<?')
             if cut is not None: params.append(cut)
         selected = other if result_group == 'other' else leading if result_group == 'leading' else total
+        return join, clause, params, cut, leading, other, selected
+
+    @contextmanager
+    def open_page_stream(self, limit=60, *, literal_only=False, group_threshold=None, result_group='all'):
+        """Sequential O(M) cursor for result_sink consumers; evaluates COUNT and boundary once."""
+        if type(limit) is not int or not 1 <= limit <= 120:
+            raise ValueError('Invalid paging')
+        join, clause, params, cut, leading, other, selected = self._page_plan(
+            literal_only=literal_only, group_threshold=group_threshold, result_group=result_group)
+        cursor = None
+        if selected > 0:
+            with self._operation():
+                cursor = self._db.execute(
+                    'SELECT r.item_id,r.exact' + join + clause + ' ORDER BY r.value DESC,r.item_id', params)
+        next_page = 0
+
+        def read_page(page):
+            nonlocal next_page
+            if type(page) is not int or page != next_page:
+                raise ValueError('Result cursor must be consumed sequentially')
+            next_page += 1
+            rows = []
+            if cursor is not None:
+                with self._operation():
+                    rows = cursor.fetchmany(limit)
+            return {'total': selected, 'page': page, 'limit': limit,
+                    'ranked': [(item, float.fromhex(exact)) for item, exact in rows],
+                    'group_boundary': cut, 'leading_total': leading, 'other_total': other}
+
+        try:
+            yield read_page
+        finally:
+            if cursor is not None:
+                cursor.close()
+
+    def page(self, page=0, limit=60, *, literal_only=False, group_threshold=None, result_group='all'):
+        if type(page) is not int or page < 0 or type(limit) is not int or not 1 <= limit <= 120:
+            raise ValueError('Invalid paging')
+        offset = page * limit
+        join, clause, params, cut, leading, other, selected = self._page_plan(
+            literal_only=literal_only, group_threshold=group_threshold, result_group=result_group)
         rows = [] if offset >= selected else list(self._records(
             'SELECT r.item_id,r.exact' + join + clause + ' ORDER BY r.value DESC,r.item_id LIMIT ? OFFSET ?', params + [limit, offset]))
         return {'total': selected, 'page': page, 'limit': limit,

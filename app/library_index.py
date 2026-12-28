@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import native_accel
+from storage_lease import win_long_path
 
 _ORIG_SCANDIR = os.scandir
 
@@ -110,7 +111,7 @@ def folder_title(root_path, relative_path) -> str:
 
 
 def _reparse(info):
-    return bool((getattr(info, 'st_file_attributes', 0) or 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+    return bool((getattr(info, 'st_file_attributes', 0) or 0) & 0x400)
 
 
 @dataclass(frozen=True)
@@ -218,16 +219,18 @@ class LibraryIndex:
         if recursive is not None and type(recursive) is not bool:
             raise ValueError('Include subfolders must be true or false')
         default_shelf=default_shelf.strip()
-        requested = Path(path).expanduser()
-        if requested.is_symlink():
-            raise ValueError('Symlink roots are not supported')
+        requested = Path(path).expanduser().absolute()
         try:
-            requested_info = requested.stat(follow_symlinks=False)
+            # Resolving first would hide a junction anywhere above the root.
+            for part in reversed((requested, *requested.parents)):
+                info = win_long_path(part).stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    raise ValueError('Symlink roots are not supported')
+                if _reparse(info):
+                    raise ValueError('Reparse-point roots are not supported')
+            root = requested.resolve(strict=True)
         except OSError as error:
             raise ValueError('Root must exist and be accessible') from error
-        if _reparse(requested_info):
-            raise ValueError('Reparse-point roots are not supported')
-        root = requested.resolve(strict=True)
         if not root.is_dir() or root.is_symlink():
             raise ValueError('Root must be an existing ordinary directory')
         if _reparse(root.stat(follow_symlinks=False)):

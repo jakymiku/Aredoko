@@ -93,6 +93,7 @@ def _build(ai, state):
                 if ai.cancel.is_set(): break
                 book['state'] = 'running'
                 before = state['processed']; reused = state['reused']
+                skipped_before = state.get('skipped', 0)
                 try:
                     with ai.catalog._guard:
                         ai.catalog._require_idle()
@@ -100,14 +101,15 @@ def _build(ai, state):
                         if row is None: raise KeyError('Page source unavailable')
                         pages = ai.pages.selection(request['item_id'], request['page_ids'], request['revision'])
                     ai.pages._publish_range(pages, state, request['item_id'], request['revision'])
-                    book['state'] = 'complete'; book['indexed'] = len(pages)
-                    state['indexed'] += len(pages); state['books_completed'] += 1
+                    indexed_now = len(pages) - (state.get('skipped', 0) - skipped_before)
+                    book['state'] = 'complete'; book['indexed'] = indexed_now
+                    state['indexed'] += indexed_now; state['books_completed'] += 1
                 except InterruptedError:
                     book['state'] = 'cancelled'; break
                 except Exception as ex:
                     book['state'] = 'failed'; state['books_failed'] += 1
                     book['error'] = '追加できませんでした（'+type(ex).__name__+'）。元ファイル・登録範囲を確認してください。'
-                    state['skipped'] += book['total']
+                    state['skipped'] = skipped_before + book['total']
                 finally:
                     book['processed'] = state['processed']-before
                     book['reused'] = state['reused']-reused

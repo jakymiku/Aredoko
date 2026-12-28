@@ -210,7 +210,11 @@ def main():
     parser.add_argument('--budget-if-cuda',action='store_true')
     args = parser.parse_args()
     profile=ModelProfile.from_dict(json.loads(args.profile_json)) if args.profile_json else DEFAULT_PROFILE
-    threading.Thread(target=monitor_parent,args=(args.parent_pid,),daemon=True).start()
+    # Windows venv python.exe may be a redirector with a second interpreter child.
+    # Watch BOTH the API owner and immediate OS parent so killing the redirector
+    # terminates an in-flight worker, not just its idle stdin loop.
+    for owner in {args.parent_pid, os.getppid()}:
+        threading.Thread(target=monitor_parent, args=(owner,), daemon=True).start()
     os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1')
     # Library status/progress may print to stdout; preserve the protocol channel.
     wire = sys.stdout
@@ -268,15 +272,26 @@ def main():
                         if (type(texts) is not list or not 1 <= len(texts) <= MAX_BATCH_TEXTS
                                 or any(not isinstance(t, str) or len(t) > 4096 for t in texts)):
                             raise ValueError('Invalid text batch')
-                        tuned = ensure_auto_tune()
-                        bs = min(MAX_BATCH_TEXTS, tuned['tuned_text_batch']) if (mode == 'turbo' and device == 'cuda') else min(tuned['tuned_text_batch'], 32 if device == 'cuda' else 16)
+                        if auto_tune is not None:
+                            text_bs = auto_tune['tuned_text_batch']
+                        elif device == 'cuda':
+                            try:
+                                free_bytes, _ = torch.cuda.mem_get_info()
+                                free_mib = int(free_bytes // (1024 * 1024))
+                            except (RuntimeError, AttributeError):
+                                free_mib = 0
+                            text_bs = 128 if free_mib >= 5000 else (64 if free_mib >= 2000 else 32)
+                        else:
+                            text_bs = 16
+                        bs = min(MAX_BATCH_TEXTS, text_bs) if (mode == 'turbo' and device == 'cuda') else min(text_bs, 32 if device == 'cuda' else 16)
                         vectors = _encode_with_oom_backoff(
                             lambda batch, batch_size: model.encode_texts('document', batch, batch_size=batch_size),
                             texts, bs, device, torch)
                         response = {'vectors':[v.tolist() if hasattr(v, 'tolist') else list(v) for v in vectors],
                                     'elapsed_ms':round((time.perf_counter()-started)*1000,1),
-                                    'peak_memory_mib':round(torch.cuda.max_memory_allocated()/1024**2,1) if device=='cuda' else 0,
-                                    'auto_tune':tuned}
+                                    'peak_memory_mib':round(torch.cuda.max_memory_allocated()/1024**2,1) if device=='cuda' else 0}
+                        if auto_tune is not None:
+                            response['auto_tune'] = auto_tune
                     elif operation == 'image_batch':
                         if 'cover' not in profile.modalities: raise ValueError('Unsupported modality')
                         images_items = request.get('images')

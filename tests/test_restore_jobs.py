@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 from production import ProductionCatalog
 import storage_backup
 from storage_backup import backup, restore, create_backup, RecoveryError
-from restore_jobs import RestoreJobManager, RestoreJob
+from restore_jobs import RestoreJobManager, RestoreJob, RestoreStagingJobs
 
 
 class RestoreJobsTests(unittest.TestCase):
@@ -46,6 +46,40 @@ class RestoreJobsTests(unittest.TestCase):
         storage_backup.create_backup(self.catalog_path, zip_path)
         self.assertTrue(zip_path.is_file())
         return zip_path
+
+    def test_immediate_discard_or_retry_after_terminal_state(self):
+        valid = self._create_valid_zip()
+        for state, source in [('completed', valid), ('failed', self.base / 'missing.zip')]:
+            with self.subTest(state=state):
+                jobs = RestoreStagingJobs(self.base / state)
+                self.addCleanup(jobs.close)
+                published, release = threading.Event(), threading.Event()
+                run = jobs.manager._run
+
+                def hold_thread_after_publication(job):
+                    run(job)
+                    published.set()
+                    release.wait(10)
+
+                body = {'consent': True, 'source': str(source), 'without_vectors': False}
+                with patch.object(jobs.manager, '_run', hold_thread_after_publication):
+                    jobs.start(body)
+                first = jobs.current
+                try:
+                    self.assertTrue(published.wait(5))
+                    self.assertEqual(jobs.snapshot()['state'], state)
+                    self.assertTrue(first._thread.is_alive())
+                    if state == 'completed':
+                        result = jobs.discard({'consent': True, 'job_id': first.job_id})
+                        self.assertEqual(result['state'], 'idle')
+                        self.assertFalse(first.staging_path.exists())
+                    else:
+                        second = jobs.start(body)
+                        self.assertNotEqual(second['job_id'], first.job_id)
+                        jobs.manager.wait(second['job_id'], timeout=5)
+                finally:
+                    release.set()
+                    first._thread.join(5)
 
     def test_successful_staging_from_valid_backup_bundle(self):
         zip_path = self._create_valid_zip()

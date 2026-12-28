@@ -97,6 +97,7 @@ class ShelfStore:
     def scalar_in_transaction(db,entity,object_ids,value):
         table,key,relation=('items','item_id','item_shelves') if entity=='item' else ('library_roots','root_id','root_shelves')
         if not isinstance(value,str) or len(value)>80:raise ValueError('Invalid shelf name')
+        value=value.strip()
         for oid in object_ids:
             if db.execute(f'SELECT id FROM {table} WHERE id=?',(oid,)).fetchone() is None:raise KeyError(oid)
             count=db.execute(f'SELECT count(*) FROM {relation} WHERE {key}=?',(oid,)).fetchone()[0]

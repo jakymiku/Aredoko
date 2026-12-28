@@ -523,7 +523,7 @@ class PreviewReader:
                 if suffix in IMAGE_MIME:
                     if not 1 <= info.st_size <= MAX_LARGE_IMAGE_BYTES:
                         raise PreviewUnavailable('Image exceeds preview limit')
-                    header = file.read(4096)
+                    header = file.read(32768)
                     file.seek(0)
                     is_anim_header = detect_animation_header(header)
                     img_data = None
@@ -596,7 +596,7 @@ class PreviewReader:
                 root_path = Path(row['path'])
                 parents = (*reversed(root_path.parents), root_path, *(root_path.joinpath(*parts[:i]) for i in range(1, len(parts))))
                 for parent in parents:
-                    p_info = parent.stat(follow_symlinks=False)
+                    p_info = win_long_path(parent).stat(follow_symlinks=False)
                     if _reparse(p_info) or stat.S_ISLNK(p_info.st_mode):
                         raise ReaderChanged('Source location changed')
                 if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns):
@@ -756,7 +756,7 @@ class PreviewReader:
                     elif operation == 'image_manifest':
                         result = self.animations.inspect(file, info.st_size, current_revision, item_id, IMAGE_MIME[suffix])
                     elif operation in ('image_info', 'animation_source'):
-                        header = file.read(4096)
+                        header = file.read(32768)
                         result = {'item_id': item_id, 'revision': current_revision,
                                   'mime': image_mime(header), 'size_bytes': info.st_size,
                                   'animation_candidate': detect_animation_header(header)}
@@ -769,7 +769,7 @@ class PreviewReader:
                         data = self.animations.render_frame(file, info.st_size, current_revision, page, VIEWER_MAX_EDGE)
                         mime = 'image/png'
                     if operation not in ('tag_source', 'page_catalog', 'image_info', 'image_manifest', 'image_frame', 'image_original', 'animation_source'):
-                        header = file.read(4096)
+                        header = file.read(32768)
                         file.seek(0)
                         is_anim_header = detect_animation_header(header)
                         if info.st_size <= MAX_IMAGE_BYTES and not (operation in ('preview', 'cover_input', 'tag_input') and is_anim_header):
@@ -865,7 +865,7 @@ class PreviewReader:
                               else (*reversed(root_path.parents), root_path))
                 parents = (*root_chain, *(root_path.joinpath(*parts[:i]) for i in range(1, len(parts))))
                 for parent in parents:
-                    p_info = parent.stat(follow_symlinks=False)
+                    p_info = win_long_path(parent).stat(follow_symlinks=False)
                     if _reparse(p_info) or stat.S_ISLNK(p_info.st_mode):
                         if operation in ('video_manifest','video_range','video_frame','video_window','video_compat_source','video_compat_manifest','audio_manifest','audio_range','tag_source','tag_input','page_catalog','page_input','animation_source','image_info','image_manifest','image_frame','image_original','manifest','page'):
                             raise ReaderChanged('Source location changed')
@@ -916,7 +916,7 @@ def _safe_folder(root, relative):
     if relative == FOLDER_ROOT:
         directory = Path(root)
         for component in [*reversed(directory.parents), directory]:
-            info = component.stat(follow_symlinks=False)
+            info = win_long_path(component).stat(follow_symlinks=False)
             if _reparse(info) or stat.S_ISLNK(info.st_mode):
                 raise PreviewUnavailable('Linked locations are not previewed')
     else:
@@ -924,7 +924,7 @@ def _safe_folder(root, relative):
         if not inner or '.' in PurePosixPath(inner).parts:
             raise PreviewUnavailable('Invalid location')
         directory = _safe_path(root, inner)
-    if not stat.S_ISDIR(directory.stat(follow_symlinks=False).st_mode):
+    if not stat.S_ISDIR(win_long_path(directory).stat(follow_symlinks=False).st_mode):
         raise PreviewUnavailable('Folder book is no longer a folder')
     return directory
 

@@ -231,6 +231,7 @@ internal sealed class ThumbnailService(LibraryApi api)
     public async Task<BitmapImage?> GetAsync(MediaRow row, CancellationToken cancellation, int edge = PreviewPolicy.Edge)
     {
         if (row.Availability != "present" || (row.Kind != "image" && row.Kind != "book" && row.Kind != "archive" && row.Kind != "video")) return null;
+        cancellation.ThrowIfCancellationRequested();
         if (TryGetCached(row, edge) is { } cached) return cached;
         (long Generation, int ItemId, int Edge) key;
         byte[]? cachedPng;
@@ -273,18 +274,19 @@ internal sealed class ThumbnailService(LibraryApi api)
         }
         try
         {
-            cancellation.ThrowIfCancellationRequested();
             // All supported media thumbnails (including videos) flow through the
             // guarded persistent thumbnail endpoint with live source validation.
             byte[]? png;
             if (cachedPng is not null)
             {
+                cancellation.ThrowIfCancellationRequested();
                 png = cachedPng;
             }
             else
             {
                 try
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     png = await sharedFetch!.Task.WaitAsync(cancellation);
                 }
                 finally
@@ -313,7 +315,7 @@ internal sealed class ThumbnailService(LibraryApi api)
             cancellation.ThrowIfCancellationRequested();
             if (TryGetCached(row, edge) is { } racedHit) return racedHit;
             using var stream = await CreateMemoryStreamAsync(png, cancellation);
-            var image = new BitmapImage { DecodePixelWidth = edge, DecodePixelType = DecodePixelType.Logical };
+            var image = new BitmapImage();
             await image.SetSourceAsync(stream);
             cancellation.ThrowIfCancellationRequested();
             var pixelBytes = (long)image.PixelWidth * image.PixelHeight * 4L;

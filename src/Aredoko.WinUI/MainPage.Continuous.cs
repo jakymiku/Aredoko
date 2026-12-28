@@ -92,19 +92,32 @@ public sealed partial class MainPage
         {
             var firstBlock = start / VirtualBlockSize;
             var expectedFull = Math.Min(VirtualBlockSize, Math.Max(0, virtualTotal - firstBlock * VirtualBlockSize));
-            if (items.Count >= expectedFull)
+            if (expectedFull > 0 && items.Count >= expectedFull)
             {
                 for (var offset = 0; offset + expectedFull <= items.Count;)
                 {
                     var blockStart = start + offset;
                     var blockIndex = blockStart / VirtualBlockSize;
                     var blockLen = Math.Min(VirtualBlockSize, Math.Max(0, virtualTotal - blockStart));
-                    if (offset + blockLen > items.Count) break;
+                    if (blockLen <= 0 || offset + blockLen > items.Count) break;
                     var list = new List<MediaRow>(blockLen);
                     for (var k = 0; k < blockLen; k++) list.Add(items[offset + k]);
                     RecordCachedBlock(blockIndex, list);
                     offset += blockLen;
                 }
+            }
+        }
+    }
+
+    private void EvictRowDictionariesRange(int fromOrdinal, int toOrdinal)
+    {
+        for (var ord = fromOrdinal; ord < toOrdinal; ord++)
+        {
+            if (rowByOrdinal.Remove(ord, out var evictedRow) &&
+                ordinalById.TryGetValue(evictedRow.Id, out var mappedOrd) && mappedOrd == ord)
+            {
+                ordinalById.Remove(evictedRow.Id);
+                rowById.Remove(evictedRow.Id);
             }
         }
     }
@@ -253,7 +266,11 @@ public sealed partial class MainPage
 
     private async Task RecoverExpiredSessionAsync(ResultSession expired)
     {
-        if (disposed || !ReferenceEquals(resultSession, expired) || !await transitions.WaitAsync(0)) return;
+        if (disposed || !ReferenceEquals(resultSession, expired) || !await transitions.WaitAsync(0))
+        {
+            virtualSessionRefreshing = false;
+            return;
+        }
         try
         {
             if (!disposed && ReferenceEquals(resultSession, expired) && !PendingSearch)
@@ -440,9 +457,13 @@ public sealed partial class MainPage
             var result = await window.ReadAsync(offset, count, token);
             if (disposed || token.IsCancellationRequested || !ReferenceEquals(session, resultSession) || !ReferenceEquals(buffer, browseBuffer)) return;
             var previousStart = buffer.Start;
+            var previousEnd = buffer.End;
             var needAnchor = forward ? (buffer.Items.Count + result.Items.Count > buffer.MaxCapacity) : true;
             var anchor = needAnchor ? CaptureBrowseAnchor() : null;
-            buffer.Extend(offset, result); browseStart = buffer.Start; rows = buffer.Items.ToList(); StoreRowsRange(offset, result.Items); SyncRowsState(updateCaptionHeight: false);
+            buffer.Extend(offset, result);
+            if (buffer.Start > previousStart) EvictRowDictionariesRange(previousStart, buffer.Start);
+            if (buffer.End < previousEnd) EvictRowDictionariesRange(buffer.End, previousEnd);
+            browseStart = buffer.Start; rows = buffer.Items.ToList(); StoreRowsRange(offset, result.Items); SyncRowsState(updateCaptionHeight: false);
             var startShifted = buffer.Start != previousStart;
             var wasPopulating = populating; populating = true;
             try

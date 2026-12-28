@@ -9,36 +9,53 @@ public sealed class ReaderProgressWriter(Func<ArchiveManifest,ReaderProgress,Tas
     private Task drain=Task.CompletedTask;
     private bool running;
     private long version;
-    public Exception? LastError {get;private set;}
+    private Exception? lastError;
+    public Exception? LastError {get{lock(sync)return lastError;}}
     public event Action<Exception?>? StateChanged;
     public bool HasPending {get{lock(sync)return running;}}
     public void Queue(ArchiveManifest book,int page,ReaderDisplayMode mode)
     {
         book.Validate();var progress=new ReaderProgress(book.Revision,page,mode);progress.Validate();
         if(page>=book.PageCount)throw new ArgumentOutOfRangeException(nameof(page));
+        TaskCompletionSource? completion=null;
         lock(sync)
         {
             pending=new(book,progress,++version);
-            if(!running){running=true;drain=DrainAsync();}
+            if(!running)
+            {
+                running=true;
+                completion=new(TaskCreationOptions.RunContinuationsAsynchronously);
+                drain=completion.Task;
+            }
         }
+        if(completion is not null)_ = DrainAsync(completion);
     }
     public Task FlushAsync(){lock(sync)return drain;}
-    private async Task DrainAsync()
+    private async Task DrainAsync(TaskCompletionSource completion)
     {
-        while(true)
+        try
         {
-            Pending current;
-            lock(sync)
+            while(true)
             {
-                if(pending is null){running=false;return;}
-                current=pending;pending=null;
+                Pending current;
+                lock(sync)
+                {
+                    if(pending is null){running=false;break;}
+                    current=pending;pending=null;
+                }
+                Exception? error=null;
+                try{await save(current.Book,current.Progress);}
+                catch(Exception ex){error=ex;}
+                bool notify;
+                lock(sync){notify=current.Version==version;if(notify)lastError=error;}
+                if(notify)StateChanged?.Invoke(error);
             }
-            Exception? error=null;
-            try{await save(current.Book,current.Progress);}
-            catch(Exception ex){error=ex;}
-            bool notify;
-            lock(sync){notify=current.Version==version;if(notify)LastError=error;}
-            if(notify)StateChanged?.Invoke(error);
+            completion.TrySetResult();
+        }
+        catch(Exception ex)
+        {
+            lock(sync){running=false;}
+            completion.TrySetException(ex);
         }
     }
 }

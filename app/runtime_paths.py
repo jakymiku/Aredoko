@@ -1,6 +1,7 @@
 """Explicit local runtime locations; never search PATH or download assets."""
 import os
 from pathlib import Path
+import stat
 
 
 def worker_python(repo, override=None):
@@ -12,7 +13,13 @@ def model_directory(repo, relative, models_root=None):
     target = base / relative
     # Inspect lexical ancestors before resolve() can hide links/junctions.
     for part in reversed((target, *target.parents)):
-        if part.is_symlink() or (part.exists() and getattr(part.stat(), 'st_file_attributes', 0) & 0x400):
+        try:
+            info = part.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue  # A model may not have been installed yet.
+        except OSError as error:
+            raise ValueError('Model directory is not accessible') from error
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             raise ValueError('Linked model directory is not allowed')
     if not target.resolve().is_relative_to(base.resolve()):
         raise ValueError('Model directory escapes models')

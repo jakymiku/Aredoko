@@ -397,7 +397,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
             openSettled = true;
             if (disposed || current != version)
             {
-                rangeSource?.Dispose(); nextPlayer.Source = null; playerElement.SetMediaPlayer(null); nextPlayer.Dispose(); source.Dispose(); stream.Dispose();
+                rangeSource?.Dispose(); nextPlayer.Source = null; if (ReferenceEquals(playerElement.MediaPlayer, nextPlayer)) playerElement.SetMediaPlayer(null); nextPlayer.Dispose(); source.Dispose(); stream.Dispose();
                 rangeSource = null; nextPlayer = null; source = null; stream = null;
                 return;
             }
@@ -426,7 +426,7 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         finally
         {
             rangeSource?.Dispose();
-            if (nextPlayer is not null) { try { nextPlayer.Source = null; playerElement.SetMediaPlayer(null); nextPlayer.Dispose(); } catch { } }
+            if (nextPlayer is not null) { try { nextPlayer.Source = null; if (ReferenceEquals(playerElement.MediaPlayer, nextPlayer)) playerElement.SetMediaPlayer(null); nextPlayer.Dispose(); } catch { } }
             source?.Dispose();
             stream?.Dispose();
         }
@@ -544,13 +544,26 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         ShowChrome();
     }
 
+    private long seekGuardUntilTick;
+
     private void SyncPosition()
     {
         if (disposed || !loaded || !playing || mediaPlayer is null) return;
         var session = mediaPlayer.PlaybackSession;
         var state = session.PlaybackState;
         var sessionPos = session.Position;
-        if (sessionPos > position) position = VideoPlayerPolicy.ClampSeek(sessionPos, duration);
+        if (seekGuardUntilTick != 0)
+        {
+            if (Math.Abs((sessionPos - position).TotalMilliseconds) < 400 || Environment.TickCount64 >= seekGuardUntilTick)
+            {
+                seekGuardUntilTick = 0;
+                if (sessionPos > position) position = VideoPlayerPolicy.ClampSeek(sessionPos, duration);
+            }
+        }
+        else if (sessionPos > position)
+        {
+            position = VideoPlayerPolicy.ClampSeek(sessionPos, duration);
+        }
         if (state == MediaPlaybackState.Playing) observedPlaying = true;
         if (!seekDragging && duration > TimeSpan.Zero)
         {
@@ -641,7 +654,9 @@ internal sealed class VideoPlayerView : Grid, IDisposable, IViewerWindowTitle
         if(!loaded||busy||failed||mediaPlayer is null)return;
         ended = false;
         stalledAtEndTicks = 0;
-        position=VideoPlayerPolicy.ClampSeek(target,duration);mediaPlayer.PlaybackSession.Position=position;
+        position=VideoPlayerPolicy.ClampSeek(target,duration);
+        seekGuardUntilTick=Environment.TickCount64+350;
+        mediaPlayer.PlaybackSession.Position=position;
         lastTickPosition = position;
         positionText.Text=VideoPlayerPolicy.FormatPosition(position,duration);
         ViewerNotice.Set(status);UpdateControls();

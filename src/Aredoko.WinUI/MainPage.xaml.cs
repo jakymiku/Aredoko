@@ -186,8 +186,8 @@ public sealed partial class MainPage : Page
         ReferenceEquals(a,b)||(a is not null&&b is not null&&a.SequenceEqual(b));
     private bool PendingSearch => !folderHubOpen&&!shelfHubOpen&&!settingsHubOpen&&(Query.Text!=lastQuery||selectedKindFilter!=lastKind||SearchMode.SelectedIndex!=lastMode||!SameRoots(selectedSearchRoots,lastRoots)||(AIMatchedOnly.IsChecked==true)!=lastLiteralOnly||BoundaryValue()!=lastBoundary||AIResultGroup.SelectedIndex!=lastResultGroup);
     private bool PendingAutoSearch => PendingSearch && SearchMode.SelectedIndex==lastMode && ((similarityOrigin is not null && Query.Text==lastQuery) || !SearchMethod.FromIndex(SearchMode.SelectedIndex).IsAI);
-    private EditorState CurrentCommitted()=>new(string.Join(", ",draftTags),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
-    private EditorState Current()=>new(string.Join(", ",EffectiveDraftTags()),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){ShelfIds=editingShelfIds.ToArray()};
+    private EditorState CurrentCommitted()=>new(string.Join(", ",draftTags),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){TagItems=draftTags.ToArray(),ShelfIds=editingShelfIds.ToArray()};
+    private EditorState Current(){var effective=EffectiveDraftTags();return new(string.Join(", ",effective),editingShelfIds.Length==0?"":ShelfName(editingShelfIds.Min()),Favorite.IsChecked==true,Reviewed.IsChecked==true){TagItems=effective,ShelfIds=editingShelfIds.ToArray()};}
     private bool Dirty=>active is not null && EditorState.IsDirty(saved,Current());
     private PendingEdit PendingDetailEdit=>active is null?PendingEdit.None:saved.PendingChanges(CurrentCommitted(),Tags.Text);
     private bool CanRevertToInitial(PendingEdit pending)=>active is not null && (pending==PendingEdit.UnsavedDraft || (initialSavedItemId==active.Id && EditorState.IsDirty(initialSaved,saved)));
@@ -1251,7 +1251,6 @@ public sealed partial class MainPage : Page
     private void UpdateItemSizesCore()
     {
         UpdateShelfItemSizes();
-        cachedGridCaptionMinHeight = ComputeGridCaptionMinHeight();
         ++layoutSizeEpoch;
         SyncItemsWrapGridSize();
         foreach (var item in realizedItems.ToArray())
@@ -1569,7 +1568,7 @@ public sealed partial class MainPage : Page
                 detailScrollItemId=row.Id;
                 detailScrollResetPending=true;
             }
-            active=row; editingShelfIds=active.ShelfIds.ToArray();draftTags=active.Tags.ToArray();saved=new(string.Join(", ",draftTags),active.Shelf,active.Favorite,active.Reviewed){ShelfIds=editingShelfIds.ToArray()};
+            active=row; editingShelfIds=active.ShelfIds.ToArray();draftTags=active.Tags.ToArray();saved=new(string.Join(", ",draftTags),active.Shelf,active.Favorite,active.Reviewed){TagItems=draftTags.ToArray(),ShelfIds=editingShelfIds.ToArray()};
             if(initialSavedItemId!=row.Id)
             {
                 initialSavedItemId=row.Id;
@@ -1624,13 +1623,13 @@ public sealed partial class MainPage : Page
         DetailSaveBar.Visibility=active is not null&&(showButtons||saving||blocked||!string.IsNullOrEmpty(EditStatus.Text))
             ?Visibility.Visible:Visibility.Collapsed;
     }
-    private void UpdateDirty()
+    private void UpdateDirty(bool refreshActions=true)
     {
         if(!ready)return;
         var blocked=active is not null&&tagReviewSyncItem==active.Id;
         Tags.IsEnabled=Shelf.IsEnabled=ChooseShelvesButton.IsEnabled=Favorite.IsEnabled=Reviewed.IsEnabled=!blocked;
         if(CommitTagInputButton is not null)CommitTagInputButton.IsEnabled=!blocked&&active is not null&&!saving&&!string.IsNullOrWhiteSpace(Tags.Text);
-        UpdateDetailActions();
+        if(refreshActions)UpdateDetailActions();
         if(blocked)
         {
             revertStatusActive=false;
@@ -1868,7 +1867,7 @@ public sealed partial class MainPage : Page
     private void Editor_Changed(object sender,TextChangedEventArgs e)
     {
         // TextChanged can arrive after tag validation. Only draft edits supersede its error.
-        UpdateDirty();
+        UpdateDirty(refreshActions:false);
     }
     private async void Favorite_Checked(object sender,RoutedEventArgs args)
     {
@@ -1938,6 +1937,7 @@ public sealed partial class MainPage : Page
     }
     public async Task<bool> ConfirmDiscardAsync() {
         if(saving||dialogOpen)return false;
+        if(settingsHubOpen&&HasUnsavedInlineAISettingsChanges()&&!await ConfirmDiscardInlineAISettingsAsync())return false;
         RememberCurrentLocation();
         var pending=PendingDetailEdit;
         if(!FolderDirty&&pending==PendingEdit.None)
@@ -2711,7 +2711,7 @@ public sealed partial class MainPage : Page
                     currentRowsById[neighbor.Item.Id]=neighbor.Item;
                     if(readerView is {} oldReader){await oldReader.FlushProgressAsync();readerView=null;oldReader.Dispose();}
                     if(imageViewer is {} oldImage){await oldImage.FlushFavoriteAsync();imageViewer=null;oldImage.Dispose();}
-                    if(disposed)return;
+                    if(disposed||!ReferenceEquals(viewerWindow,window))return;
                     currentRow=neighbor.Item;currentOrdinal=neighbor.Ordinal;
                     lastOpened=neighbor.Item.Id;lastOrdinal=neighbor.Ordinal;
                     if(ImageViewerPolicy.CanOpen(neighbor.Item))
@@ -2894,7 +2894,7 @@ public sealed partial class MainPage : Page
     private async Task OpenTagSuggestionsAsync(MediaRow targetRow)
     {
         if(!TagReviewProtocol.CanOpen(targetRow)||saving||dialogOpen||!await transitions.WaitAsync(0))return;
-        var id=targetRow.Id;var isDirty=active?.Id==id&&Dirty;var detailsWereOpen=Details.IsPaneOpen;dialogOpen=true;searchTimer.Stop();
+        var id=targetRow.Id;var isDirty=active?.Id==id&&PendingDetailEdit!=PendingEdit.None;var detailsWereOpen=Details.IsPaneOpen;dialogOpen=true;searchTimer.Stop();
         var openTaggerDownload=false;
         var root=XamlRoot;Windows.Foundation.TypedEventHandler<XamlRoot,XamlRootChangedEventArgs> rootChanged=(_,_)=>tagReview?.Fit(root.Size.Width,root.Size.Height);
         root.Changed+=rootChanged;
@@ -3923,11 +3923,6 @@ public sealed partial class MainPage : Page
                     failures.Add($"{label}: {AppText.TranslateBackend(ex.Message)}");
                 }
             }
-            if(selectedSearchRoots is not null&&succeeded.Count>0)
-            {
-                var remainingSearch=selectedSearchRoots.Where(id=>!succeeded.Contains(id)).ToArray();
-                if(remainingSearch.Length>0)selectedSearchRoots=remainingSearch;
-            }
             resultsNeedRefresh=true;
             thumbnails.ResetSession();
             await RefreshSearchRootsAsync();
@@ -4202,7 +4197,7 @@ public sealed partial class MainPage : Page
             root.Changed-=Fit;dialogOpen=false;
             // Re-run a literal search so the list reflects the saved dictionary,
             // but never while a tag draft is unsaved (reload would drop it).
-            try{if(!disposed&&!Dirty&&lastMode==0&&lastQuery.Length>0)await LoadAsync();}
+            try{if(!disposed&&PendingDetailEdit==PendingEdit.None&&lastMode==0&&lastQuery.Length>0)await LoadAsync();}
             finally{transitions.Release();}
         }
     }

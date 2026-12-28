@@ -111,6 +111,15 @@ PUBLIC_FOLDER_ERRORS = frozenset({
 })
 
 
+def _sqlite_busy(error):
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    # Without a code, ignore object names such as "no such table: busy".
+    message = str(error).partition(':')[0]
+    return re.search(r'\b(?:locked|busy)\b', message, re.IGNORECASE) is not None
+
+
 def create_ai(catalog,profile_path=None,ranking='mean-rrf',*,ai_python=None,models_root=None,profile_definition=None):
     repo=Path(__file__).resolve().parents[1]
     try:
@@ -130,11 +139,12 @@ def create_intent(enabled=False,question_set='v2-hybrid',check_order=True,*,ai_p
 
 def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=None,text_extractor=None,*,instance_id=None,runtime_preferences=None,tagger_profile_paths=(),active_tagger_profile=None,restore_handoff=None,acquisition_specs=(),thumbnail_disk_path=None,audio_feature=None,video_feature=None,logs_dir=None,session_logs_dir=None):
     ai=ai or create_ai(catalog)
-    if logs_dir is not None and isinstance(ai,AISearch):
-        ai.logs_dir=logs_dir
-        ai.data_dir=catalog.path.parent
+    # The launcher keeps logs and their settings in data even after a restore.
     effective_logs_dir=Path(logs_dir) if logs_dir is not None else (catalog.path.parent/'logs')
-    effective_data_dir=catalog.path.parent
+    effective_log_config_dir=effective_logs_dir.parent
+    if logs_dir is not None and isinstance(ai,AISearch):
+        ai.logs_dir=effective_logs_dir
+        ai.data_dir=effective_log_config_dir
     audio=audio_feature if audio_feature is not None else AudioDirectFeature(catalog,ai)
     video=video_feature if video_feature is not None else VideoDirectFeature(catalog,ai)
     intent=intent or SearchIntent()
@@ -172,7 +182,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                 'active_tagger_profile':active_tagger,
                 'active_profile_data':profiles.active_definition,
                 'active_tagger_data':definition.encode('utf-8') if isinstance(definition,str) else None}
-    backup_jobs=BackupJobs(catalog,quiesce=catalog.writer_fence.pause,configuration=backup_configuration)
+    backup_jobs=BackupJobs(catalog,quiesce=catalog.writer_fence.pause,configuration=backup_configuration,logs_dir=effective_logs_dir)
     restore_jobs=RestoreStagingJobs(catalog.path.parent/'restore-staging',handoff=restore_handoff)
     animations=AnimationSessions(previews)
     thumbnails=ThumbnailCache(previews,disk_path=thumbnail_disk_path,max_active=4)
@@ -308,6 +318,14 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
             return self.send(200,result)
 
         def do_GET(self):
+            try:
+                return self._handle_GET()
+            except sqlite3.OperationalError as error:
+                if not _sqlite_busy(error):
+                    raise
+                return self.send(503,{'error':'Database busy; retry shortly'})
+
+        def _handle_GET(self):
             if not self.valid_host(): return self.send(403,{'error':'Invalid host'})
             path=urlparse(self.path).path
             if path=='/api/items':
@@ -658,7 +676,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     except ValueError:return self.send(400,{'error':'Invalid skipped report query'})
                 if path=='/api/library/logs':
                     if urlparse(self.path).query:return self.send(400,{'error':'Invalid logs query'})
-                    cfg=load_log_config(effective_data_dir)
+                    cfg=load_log_config(effective_log_config_dir)
                     listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
                     return self.send(200,{'logs_dir':str(effective_logs_dir),'max_log_mb':cfg['max_log_mb'],
                         'total_bytes':listing['total_bytes'],'files':listing['files']})
@@ -711,6 +729,14 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
             return super().do_GET()
 
         def do_POST(self):
+            try:
+                return self._handle_POST()
+            except sqlite3.OperationalError as error:
+                if not _sqlite_busy(error):
+                    raise
+                return self.send(503,{'error':'Database busy; retry shortly'})
+
+        def _handle_POST(self):
             if self.path=='/api/items/update':
                 origin=f'http://127.0.0.1:{self.server.server_port}'
                 if not self.valid_host() or self.headers.get('Origin')!=origin or self.headers.get('X-Aredoko-Token')!=token:
@@ -744,10 +770,10 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                         if body:raise ValueError('Expected empty video request')
                         return self.send(200,video.cancel() if self.path.endswith('/cancel') else video.release())
                     if self.path=='/api/library/video-ai/similar':
-                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid video similarity fields')
+                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid video similarity fields')
                         return self.send(200,video.similar(**body))
                     if self.path=='/api/library/video-ai/search':
-                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid video search fields')
+                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid video search fields')
                         return self.send(200,video.search(**body))
                 if self.path.startswith('/api/library/video-audio-ai/'):
                     if self.path=='/api/library/video-audio-ai/start':return self.send(200,audio.start_video_audio(body))
@@ -755,10 +781,10 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                         if body:raise ValueError('Expected empty video audio request')
                         return self.send(200,audio.cancel_video_audio() if self.path.endswith('/cancel') else audio.release())
                     if self.path=='/api/library/video-audio-ai/search':
-                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid video audio search fields')
+                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid video audio search fields')
                         return self.send(200,audio.search_video_audio(**body))
                     if self.path=='/api/library/video-audio-ai/similar':
-                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid video audio similarity fields')
+                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid video audio similarity fields')
                         return self.send(200,audio.similar_video_audio(**body))
                 if self.path.startswith('/api/library/audio-ai/'):
                     if self.path=='/api/library/audio-ai/start':return self.send(200,audio.start(body))
@@ -766,10 +792,10 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                         if body:raise ValueError('Expected empty audio request')
                         return self.send(200,audio.cancel() if self.path.endswith('/cancel') else audio.release())
                     if self.path=='/api/library/audio-ai/search':
-                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid audio search fields')
+                        if set(body)-{'query','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid audio search fields')
                         return self.send(200,audio.search(**body))
                     if self.path=='/api/library/audio-ai/similar':
-                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids'}:raise ValueError('Invalid audio similarity fields')
+                        if set(body)-{'item_id','page','limit','view','root_ids','shelf','shelf_ids','tag'}:raise ValueError('Invalid audio similarity fields')
                         return self.send(200,audio.similar(**body))
                     return self.send(404,{'error':'Not found'})
                 if self.path.startswith('/api/library/results/'):
@@ -915,7 +941,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                             if set(body)!={'request_id'}:raise ValueError('Invalid cancellation fields')
                             return self.send(200,page_text.cancel(body['request_id']))
                         if self.path=='/api/library/page-text/search':
-                            if 'query' not in body or set(body)-{'query','kind','view','page','root_ids','shelf','shelf_ids','model'}:
+                            if 'query' not in body or set(body)-{'query','kind','view','page','root_ids','shelf','shelf_ids','model','tag'}:
                                 raise ValueError('Invalid text search fields')
                             return self.send(200,page_text.search(**body))
                         return self.send(404,{'error':'Not found'})
@@ -931,7 +957,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     except PreviewBusyError:return self.send(503,{'error':'Preview workers busy'})
                     except (PreviewUnavailable,OSError,KeyError):return self.send(404,{'error':'Page source unavailable'})
                 if self.path=='/api/library/tag-suggestions/search':
-                    if set(body)-{'query','kind','view','page','root_ids','shelf','shelf_ids','model','semantic','request_id'}:raise ValueError('Invalid candidate search fields')
+                    if set(body)-{'query','kind','view','page','root_ids','shelf','shelf_ids','model','tag','semantic','request_id'}:raise ValueError('Invalid candidate search fields')
                     semantic=body.pop('semantic',False)
                     if type(semantic) is not bool:raise ValueError('Invalid candidate search mode')
                     if semantic:return self._search_reply(body,lambda cancelled:semantic_candidates(suggestions,ai,**body,cancelled=cancelled))
@@ -1068,7 +1094,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     return self.send(200,ai.clear_skipped(reason=body.get('reason_code','')))
                 if self.path=='/api/library/logs/config':
                     if set(body)!={'max_log_mb'}:raise ValueError('Invalid log config fields')
-                    saved_cfg=save_log_config(effective_data_dir,body['max_log_mb'])
+                    saved_cfg=save_log_config(effective_log_config_dir,body['max_log_mb'])
                     pruned=enforce_log_limit(effective_logs_dir,saved_cfg['max_log_mb'],active_session_dir=session_logs_dir)
                     listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
                     return self.send(200,{'max_log_mb':saved_cfg['max_log_mb'],'total_bytes':listing['total_bytes'],
@@ -1076,7 +1102,7 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                 if self.path=='/api/library/logs/prune':
                     if set(body)-{'clear_old'} or ('clear_old' in body and type(body['clear_old']) is not bool):
                         raise ValueError('Invalid log prune fields')
-                    cfg=load_log_config(effective_data_dir)
+                    cfg=load_log_config(effective_log_config_dir)
                     pruned=enforce_log_limit(effective_logs_dir,cfg['max_log_mb'],active_session_dir=session_logs_dir,clear_old=body.get('clear_old',False))
                     listing=list_logs(effective_logs_dir,active_session_dir=session_logs_dir)
                     return self.send(200,{'max_log_mb':cfg['max_log_mb'],'total_bytes':listing['total_bytes'],

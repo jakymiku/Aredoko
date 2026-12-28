@@ -158,6 +158,109 @@ class AISkipAndLogTests(unittest.TestCase):
         self.assertEqual(classify_skip_reason(PreviewUnavailable('Location unavailable'))[0], 'file_unavailable')
         self.assertEqual(classify_skip_reason(PreviewUnavailable('Archive has no supported image'))[0], 'archive_no_images')
 
+    def test_pruning_requires_owned_session_and_every_entry_to_be_safe(self):
+        self.logs_dir.mkdir()
+        foreign = self.logs_dir / 'backup'
+        invalid = self.logs_dir / ('20261120-000002-' + 'A' * 32)
+        mixed, nested, active, owned = [
+            self.logs_dir / ('20261120-000001-' + ch * 32) for ch in 'abcd']
+        for folder in (foreign, invalid, mixed, nested, active, owned):
+            folder.mkdir()
+            (folder / 'app.log').write_bytes(b'keep')
+        (foreign / 'app.log').write_bytes(b'x' * (6 * 1024 * 1024))
+        (mixed / 'manifest.json').write_bytes(b'{}')
+        (nested / 'child.log').mkdir()
+        (owned / 'app.log.bak').write_bytes(b'old')
+        (self.logs_dir / 'startup-notes.txt').write_bytes(b'mine')
+        startup = self.logs_dir / ('frontend-startup-' + '9' * 32 + '.log')
+        startup.write_bytes(b'old')
+        for clear in (False, True):
+            result = enforce_log_limit(self.logs_dir, 5, active_session_dir=active, clear_old=clear)
+            self.assertEqual(result['pruned_files'], 0 if clear else 3)
+            self.assertFalse(owned.exists())
+            self.assertFalse(startup.exists())
+            for folder in (foreign, invalid, mixed, nested, active):
+                self.assertTrue((folder / 'app.log').is_file(), folder)
+            self.assertEqual((mixed / 'manifest.json').read_bytes(), b'{}')
+            self.assertTrue((nested / 'child.log').is_dir())
+            self.assertEqual((self.logs_dir / 'startup-notes.txt').read_bytes(), b'mine')
+
+    def test_hardlinks_block_read_append_trim_prune_and_settings(self):
+        session = self.logs_dir / ('20261120-000001-' + 'a' * 32)
+        session.mkdir(parents=True)
+        (session / 'backend.log').write_bytes(b'keep sibling')
+        original = self.root / 'original'
+        contents = b'x' * 20000
+        original.write_bytes(contents)
+        links = (session / 'app.log', self.logs_dir / 'ai-index.log',
+                 self.logs_dir / ('startup-' + 'a' * 32 + '.log'))
+        for link in links:
+            os.link(original, link)
+        append_ai_index_log(self.logs_dir, 'do not append')
+        with self.assertRaises(ValueError):
+            read_log_tail(self.logs_dir, 'ai-index.log')
+        self.assertEqual([row['id'] for row in list_logs(self.logs_dir)['files']],
+                         [session.name + '/backend.log'])
+        self.assertEqual(enforce_log_limit(self.logs_dir, 5, clear_old=True)['pruned_files'], 0)
+        self.assertEqual((session / 'backend.log').read_bytes(), b'keep sibling')
+        self.assertEqual(original.read_bytes(), contents)
+        self.assertTrue(all(link.samefile(original) for link in links))
+        save_log_config(self.root, 9)
+        os.link(self.root / 'log-settings.json', self.root / 'copy')
+        self.assertEqual(load_log_config(self.root)['max_log_mb'], DEFAULT_MAX_LOG_MB)
+        with self.assertRaises(ValueError):
+            save_log_config(self.root, 10)
+
+    @unittest.skipUnless(os.name == 'nt', 'NTFS junction')
+    def test_log_junctions_are_not_traversed_even_above_data(self):
+        import _winapi
+        data = self.root / 'other' / 'data'
+        logs = data / 'logs'
+        logs.mkdir(parents=True)
+        save_log_config(data, 7)
+        contents = b'x' * 20000
+        (logs / 'ai-index.log').write_bytes(contents)
+        self.logs_dir.mkdir()
+        session = self.logs_dir / ('20261120-000001-' + 'a' * 32)
+        _winapi.CreateJunction(str(logs), str(session))
+        alias = self.root / 'alias'
+        _winapi.CreateJunction(str(data.parent), str(alias))
+        unsafe = alias / 'data'
+        for path in (self.logs_dir, unsafe / 'logs'):
+            self.assertEqual(list_logs(path), {'total_bytes': 0, 'files': []})
+            self.assertEqual(enforce_log_limit(path, 5, clear_old=True)['pruned_files'], 0)
+        with self.assertRaises(ValueError):
+            read_log_tail(self.logs_dir, session.name + '/ai-index.log')
+        append_ai_index_log(unsafe / 'logs', 'ignored')
+        self.assertEqual(load_log_config(unsafe)['max_log_mb'], DEFAULT_MAX_LOG_MB)
+        with self.assertRaises(ValueError):
+            save_log_config(unsafe, 10)
+        self.assertEqual(load_log_config(data)['max_log_mb'], 7)
+        self.assertTrue(session.is_junction())
+        self.assertEqual((logs / 'ai-index.log').read_bytes(), contents)
+
+    def test_failed_trim_and_locked_startup_log_preserve_originals(self):
+        self.logs_dir.mkdir()
+        log = self.logs_dir / 'winui.log'
+        contents = b'old\n' * 6000 + b'newest\n'
+        log.write_bytes(contents)
+        startup = self.logs_dir / ('startup-' + 'a' * 32 + '.log')
+        startup.write_bytes(b'open')
+        unlink = Path.unlink
+        def locked(path):
+            if path == startup:
+                raise PermissionError
+            unlink(path)
+        with patch('log_manager.os.replace', side_effect=PermissionError), patch.object(Path, 'unlink', locked):
+            self.assertEqual(enforce_log_limit(self.logs_dir, 5, clear_old=True)['pruned_files'], 0)
+        self.assertEqual(set(self.logs_dir.iterdir()), {log, startup})
+        self.assertEqual(log.read_bytes(), contents)
+        self.assertEqual(startup.read_bytes(), b'open')
+        enforce_log_limit(self.logs_dir, 5, clear_old=True)
+        self.assertLessEqual(log.stat().st_size, 16384)
+        self.assertTrue(log.read_bytes().endswith(b'newest\n'))
+        self.assertFalse(startup.exists())
+
     def test_log_manager_limits_and_http_endpoints(self):
         self.assertEqual(load_log_config(self.root)['max_log_mb'], DEFAULT_MAX_LOG_MB)
         save_log_config(self.root, 5)
@@ -186,10 +289,22 @@ class AISkipAndLogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_log_tail(self.logs_dir, 'notlog.txt')
 
-        # HTTP endpoint roundtrip
+        # The restored catalog lives below data, while the launcher still uses data/logs.
+        restored = self.root / 'restores' / ('c' * 32)
+        restored.mkdir(parents=True)
+        catalog = ProductionCatalog(restored / 'catalog.sqlite')
+        self.addCleanup(catalog.close)
+        ai = AISearch(catalog, _BatchStubEncoder())
+        self.addCleanup(ai.close)
+        save_log_config(restored, 11)
         from http.server import ThreadingHTTPServer
         token = 'tok-test'
-        handler_cls = production_handler(self.catalog, token, ai=self.ai, logs_dir=self.logs_dir, session_logs_dir=active_session)
+        handler_cls = production_handler(catalog, token, ai=ai, logs_dir=self.logs_dir, session_logs_dir=active_session)
+        for owner in (handler_cls.setup_jobs, handler_cls.animations, handler_cls.results, handler_cls.thumbnails,
+                      handler_cls.backup_jobs, handler_cls.restore_jobs):
+            self.addCleanup(owner.close)
+        self.assertEqual(ai.logs_dir, self.logs_dir)
+        self.assertEqual(ai.data_dir, self.root)
         srv = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
         self.addCleanup(srv.server_close)
         th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -199,6 +314,7 @@ class AISkipAndLogTests(unittest.TestCase):
         headers = {'Host': f'127.0.0.1:{port}', 'Origin': f'http://127.0.0.1:{port}', 'X-Aredoko-Token': token}
 
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        self.addCleanup(conn.close)
         conn.request('GET', '/api/library/logs', headers=headers)
         r1 = conn.getresponse()
         body1 = json.loads(r1.read())
@@ -217,11 +333,22 @@ class AISkipAndLogTests(unittest.TestCase):
         body3 = json.loads(r3.read())
         self.assertEqual(r3.status, 200)
         self.assertEqual(body3['max_log_mb'], 25)
+        self.assertEqual(load_log_config(self.root)['max_log_mb'], 25)
+        self.assertEqual(load_log_config(restored)['max_log_mb'], 11)
+
+        backup = {'consent': True, 'output': str(self.logs_dir / 'backup'),
+                  'selection': {'settings': True, 'history': True, 'reader_progress': True, 'vectors': False}}
+        conn.request('POST', '/api/library/backup/start', body=json.dumps(backup),
+                     headers={**headers, 'Content-Type': 'application/json'})
+        rejected = conn.getresponse()
+        rejected.read()
+        self.assertEqual(rejected.status, 400)
+        self.assertIsNone(handler_cls.backup_jobs.thread)
 
         conn.request('GET', '/api/library/ai/skipped', headers=headers)
         r4 = conn.getresponse()
         self.assertEqual(r4.status, 200)
-        conn.close()
+        r4.read()
 
 
 if __name__ == '__main__':

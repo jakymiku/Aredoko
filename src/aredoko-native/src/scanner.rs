@@ -152,6 +152,10 @@ fn match_bracket(ch: char, pat: &[char], start: usize) -> Option<(bool, usize)> 
 #[inline]
 fn ext_kind(filename: &str) -> Option<u8> {
     let dot = filename.rfind('.')?;
+    // Match Python pathlib.Path.suffix: dotfiles like ".jpg" have no extension.
+    if dot == 0 {
+        return None;
+    }
     let ext = &filename[dot..];
     if ext.len() > 16 || !ext.is_ascii() {
         return None;
@@ -475,6 +479,8 @@ mod tests {
         assert!(m("page_01.png", "page_[0-9][0-9].png"));
         assert!(!m("page_a1.png", "page_[0-9][0-9].png"));
         assert!(m("page_a1.png", "page_[!0-9]?.png"));
+        assert_eq!(ext_kind(".jpg"), None);
+        assert_eq!(ext_kind("001.jpg"), Some(2));
     }
 
     #[test]

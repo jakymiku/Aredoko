@@ -135,7 +135,7 @@ public sealed class AnimationStream(HttpClient client, ImageSourceInfo source, s
             nextSequence = expected; width = w; height = h;
             return new(w, h, done, frames);
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or (InvalidOperationException and not ObjectDisposedException) or FormatException or OverflowException)
         { throw new InvalidDataException("Invalid animation response", ex); }
         finally { Volatile.Write(ref reading, 0); }
     }

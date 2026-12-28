@@ -21,7 +21,7 @@ internal sealed class AudioPreparationPanel : IDisposable
     private readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromSeconds(1)};
     private readonly CancellationTokenSource lifetime=new();
     private AudioContentStatus? latest;
-    private bool disposed,observing,command;
+    private bool disposed,observing,activeObservation,command;
     private long version;
     private bool VideoAudio=>client.SourceKind=="video";
     private string Subject=>VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio");
@@ -45,9 +45,17 @@ internal sealed class AudioPreparationPanel : IDisposable
         panel.Children.Add(stateRow);
         var actions=new FlowWrapPanel{HorizontalSpacing=8,VerticalSpacing=8};
         actions.Children.Add(start);actions.Children.Add(cancel);panel.Children.Add(actions);
-        Content=new Expander{Header=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Content=wrapInExpander?panel:new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-        var card=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=new StackPanel{Spacing=8,Children={new TextBlock{Text=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Style=(Style)Application.Current.Resources["BodyStrongTextBlockStyle"]},panel}}};
-        RootElement=wrapInExpander?Content:card;
+        if(wrapInExpander)
+        {
+            Content=new Expander{Header=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Content=panel,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+            RootElement=Content;
+        }
+        else
+        {
+            Content=new Expander{Header=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Content=new Border(),HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+            var card=new Border{Style=(Style)Application.Current.Resources["AredokoSurfaceStyle"],Child=new StackPanel{Spacing=8,Children={new TextBlock{Text=VideoAudio?AppText.L("動画の音", "Video Audio"):AppText.L("音声", "Audio"),Style=(Style)Application.Current.Resources["BodyStrongTextBlockStyle"]},panel}}};
+            RootElement=card;
+        }
         var automationPrefix=VideoAudio?"VideoAudioContent":"AudioContent";
         AutomationProperties.SetAutomationId(RootElement,automationPrefix+"Options");
         AutomationProperties.SetAutomationId(status,automationPrefix+"Status");
@@ -61,12 +69,12 @@ internal sealed class AudioPreparationPanel : IDisposable
         ToolTipService.SetToolTip(cancel,AppText.L("完了分は保存済みです。処理中の対象のみ次回やり直します", "Completed items are saved. Only the active item will re-run next time."));
         if(wrapInExpander)
         {
-            Content.Expanding+=async(_,_)=>{if(disposed)return;timer.Start();await RefreshAsync();};
+            Content.Expanding+=async(_,_)=>{if(disposed)return;activeObservation=true;timer.Start();await RefreshAsync();};
             Content.SizeChanged+=(_,args)=>
             {
                 if(!disposed&&Content.IsExpanded&&args.NewSize.Height>args.PreviousSize.Height)Content.StartBringIntoView();
             };
-            Content.Collapsed+=(_,_)=>timer.Stop();
+            Content.Collapsed+=(_,_)=>{activeObservation=false;timer.Stop();};
         }
         timer.Tick+=Tick;
         start.Click+=async(_,_)=>await CommandAsync(true);
@@ -79,10 +87,11 @@ internal sealed class AudioPreparationPanel : IDisposable
     public async Task StartObservingAsync()
     {
         if(disposed)return;
+        activeObservation=true;
         if(!timer.IsEnabled)timer.Start();
         await RefreshAsync();
     }
-    public void StopObserving()=>timer.Stop();
+    public void StopObserving(){activeObservation=false;timer.Stop();}
 
     private async void Tick(object? sender,object e)=>await RefreshAsync();
     private void Apply(AudioContentStatus value)
@@ -101,10 +110,12 @@ internal sealed class AudioPreparationPanel : IDisposable
         progress.Visibility=value.Busy?Visibility.Visible:Visibility.Collapsed;
         var current=own&&value.State=="running"?value.ItemProgress:null;
         progress.IsIndeterminate=!own||value.State!="running"||value.Target==0||current is {TotalMs:null};
-        progress.Maximum=current?.TotalMs is int total?total:Math.Max(1,value.Target);
+        progress.Maximum=current?.TotalMs is int total?Math.Max(1,total):Math.Max(1,value.Target);
         progress.Value=current is {TotalMs:not null} tracked?tracked.PreparedMs:value.Processed;
         AutomationProperties.SetName(progress,current is null?AppText.L(Subject+"の索引作成の進捗", $"{Subject} indexing progress"):AppText.L("現在の"+Subject+"の解析進捗。解析済み時刻で、保存前です。", $"Current {Subject} analysis progress (unsaved position)."));
         VisualAssets.State(stateArt,!own?null:value.Busy?"indexing":value.State=="failed"?"error":(value.State=="complete"||(value.Target>0&&value.RemainingCandidates==0))?"completed":null);
+        if(value.Busy&&activeObservation){if(!timer.IsEnabled)timer.Start();}
+        else if(timer.IsEnabled)timer.Stop();
     }
     private async Task RefreshAsync()
     {
@@ -142,6 +153,6 @@ internal sealed class AudioPreparationPanel : IDisposable
     public void Dispose()
     {
         if(disposed)return;
-        disposed=true;version++;timer.Stop();timer.Tick-=Tick;lifetime.Cancel();lifetime.Dispose();
+        disposed=true;activeObservation=false;version++;timer.Stop();timer.Tick-=Tick;lifetime.Cancel();lifetime.Dispose();
     }
 }

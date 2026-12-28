@@ -616,8 +616,10 @@ public sealed partial class MainPage
         {
             var q=string.IsNullOrEmpty(reasonFilter)?"":$"?reason={Uri.EscapeDataString(reasonFilter)}&limit=200";
             var data=await api.GetAsync("api/library/ai/skipped"+(q.Length==0?"?limit=200":q));
+            if(disposed||!inlineAiBuilt)return;
             lastSkipReportData=data;
             var total=data["total"]?.GetValue<int>()??0;
+            var filteredTotal=data["filtered_total"]?.GetValue<int>()??total;
             var byReason=data["by_reason"] as JsonObject;
             var items=data["items"] as JsonArray;
 
@@ -666,8 +668,8 @@ public sealed partial class MainPage
                     sb.AppendLine($"  {AISearchStatus.SkipReasonLabel(rc)} : {det}  [{when}]");
                 }
             }
-            if(items is not null&&total>items.Count)
-                sb.AppendLine(AppText.L($"... 他 {total-items.Count:N0} 件（全ログは ai-index.log で確認できます）",$"... {total-items.Count:N0} more (see ai-index.log for full entries)"));
+            if(items is not null&&filteredTotal>items.Count)
+                sb.AppendLine(AppText.L($"... 他 {filteredTotal-items.Count:N0} 件（全ログは ai-index.log で確認できます）",$"... {filteredTotal-items.Count:N0} more (see ai-index.log for full entries)"));
             inlineSkipListBox.Text=sb.ToString();
         }
         catch(Exception ex)

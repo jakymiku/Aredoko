@@ -166,13 +166,19 @@ class FrozenResult:
                 self.last_used = time.monotonic()
 
     def bytes(self):
-        return self.path.stat().st_size
+        if self.stop.is_set():
+            return 0
+        try:
+            return self.path.stat().st_size
+        except FileNotFoundError:
+            return 0
 
     def _currents(self,items,*,capture=False,pins=None):
         # One bounded page connection/query, no persistent access cache. The
         # generation is checked before/after and every physical source is probed.
         self.check()
         if not items:return
+        root_cache={}
         with self.catalog.connect() as db:
             ids=[item['id'] for item in items]
             rows=db.execute('SELECT '+_CURRENT_FIELDS+self.catalog.JOIN+
@@ -197,7 +203,7 @@ class FrozenResult:
                 prepared.append((item,row))
             for item,row in prepared:
                 matcher=excludes_by_root.get(row['root_id'],_MISSING) if row is not None else _MISSING
-                yield self._current(item,capture=capture,row=row,root_cache=None,exclude_matcher=matcher,pins=pins)
+                yield self._current(item,capture=capture,row=row,root_cache=root_cache,exclude_matcher=matcher,pins=pins)
         self.check()
 
     def _current(self, payload, *, capture=False, for_viewer=False, row=_MISSING, root_cache=None, exclude_matcher=_MISSING, pins=None):
@@ -508,6 +514,17 @@ class ResultSessions:
                     'total': session.expected_total, 'processed': session.processed,
                     'conditions': session.conditions}
 
+    def _cleanup_stopped(self, session_id, session):
+        if not session.stop.is_set():
+            return
+        try:
+            with self.lock:
+                if self.sessions.get(session_id) is session:
+                    self._retire(session_id, session.conditions)
+                    self.sessions.pop(session_id)
+        finally:
+            session.close()
+
     def read(self, session_id, offset=0, limit=120):
         session = self._get(session_id)
         try:
@@ -515,7 +532,7 @@ class ResultSessions:
         except (OSError, PreviewUnavailable, ReaderChanged) as error:
             raise ResultUnavailable('Result source unavailable; refresh results', conditions=session.conditions) from error
         finally:
-            if session.stop.is_set(): session.close()
+            self._cleanup_stopped(session_id, session)
 
     def neighbor(self, session_id, item_id, direction, include_books=False):
         session = self._get(session_id)
@@ -524,13 +541,13 @@ class ResultSessions:
         except (OSError, PreviewUnavailable, ReaderChanged) as error:
             raise ResultUnavailable('Result source unavailable; refresh results', conditions=session.conditions) from error
         finally:
-            if session.stop.is_set(): session.close()
+            self._cleanup_stopped(session_id, session)
 
     def locate(self,session_id,item_ids):
         session=self._get(session_id)
         try:return {'session_id':session_id,**session.locate(item_ids)}
         finally:
-            if session.stop.is_set():session.close()
+            self._cleanup_stopped(session_id,session)
 
     def edit(self,session_id,item_ids,operation,shelf_ids,keep_session=False):
         session=self._get(session_id)
@@ -538,7 +555,7 @@ class ResultSessions:
         except (OSError,PreviewUnavailable,ReaderChanged) as error:
             raise ResultUnavailable('Selection source unavailable; refresh search',conditions=session.conditions) from error
         finally:
-            if session.stop.is_set():session.close()
+            self._cleanup_stopped(session_id,session)
 
     def cancel(self, session_id):
         self.identifier(session_id)

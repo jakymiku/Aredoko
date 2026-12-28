@@ -122,7 +122,7 @@ class ResultSessionTests(unittest.TestCase):
         self.assertEqual(len(calls),0)
         with patch('result_sessions._safe_path',side_effect=observed):
             first=self.owner.read(self.sid,0,1)
-        self.assertEqual(len(calls),1);self.assertIsNone(calls[0][0])
+        self.assertEqual(len(calls),1);first_cache=calls[0][0];self.assertIsInstance(first_cache,dict)
         self.assertNotIn('_source_identity',first['items'][0])
         stored=json.loads(self.owner.sessions[self.sid].db.execute('SELECT payload FROM results WHERE ordinal=0').fetchone()[0])
         self.assertIn('_source_identity',stored)
@@ -130,7 +130,10 @@ class ResultSessionTests(unittest.TestCase):
         with patch('result_sessions._safe_path',side_effect=observed):
             page=self.owner.read(self.sid,60,60)
         self.assertEqual(len(calls),60);self.assertEqual(len(page['items']),60)
-        self.assertTrue(all(cache is None for cache,_ in calls))
+        second_cache=calls[0][0]
+        self.assertIsInstance(second_cache,dict)
+        self.assertIsNot(second_cache,first_cache)
+        self.assertTrue(all(cache is second_cache for cache,_ in calls))
 
     def test_metadata_write_during_page_validation_never_returns_mixed_rows(self):
         import result_sessions

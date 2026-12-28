@@ -10,29 +10,45 @@ public static class PageChunkRequests
     public static string LargeBookWarningMessage(string title,int pageCount,int remainingPages)=>AppText.L(
         $"「{title}」は {pageCount:N0} ページ（未登録 {remainingPages:N0} ページ）あるため、全ページの登録に時間がかかる可能性があります。\n\n途中で中止しても、処理済みのページは保持されます。このまま全ページを登録しますか？",
         $"\"{title}\" has {pageCount:N0} pages ({remainingPages:N0} unindexed), so indexing all pages may take a while.\n\nPages already processed are kept if you cancel midway. Index all pages now?");
+    private static readonly string[] CanonicalKinds=["book","image","video","audio","compressed","material"];
+    private static readonly string[] StorageKinds=["book","image","video","audio","archive","material"];
+    private static readonly string[] CanonicalQueryKinds=["book","image","video","audio","compressed","archive","material"];
     internal static string Profile(string profile)=>profile.Length is >0 and <=256?profile:throw new ArgumentException(AppText.L("モデル設定を確認してください。", "Check the AI model setting."));
     internal static JsonObject Scope(JsonObject scope)
     {
-        if(scope.Any(p=>p.Key is not ("root_ids" or "kind" or "shelf" or "book_pages")))throw new ArgumentException(AppText.L("対象範囲が無効です。", "Invalid target scope."));
-        JsonArray? roots=null;
-        if(scope["root_ids"] is JsonNode node)
+        if(scope.Any(p=>p.Key is not ("root_ids" or "kind" or "shelf" or "shelf_ids" or "shelf_filter_ids" or "tag" or "book_pages")))throw new ArgumentException(AppText.L("対象範囲が無効です。", "Invalid target scope."));
+        static long PositiveId(JsonNode? n, string error)
         {
-            long Root(JsonNode? n)
+            if(n is JsonValue value)
             {
-                if(n is JsonValue value)
-                {
-                    if(value.TryGetValue<long>(out var wide))return wide;
-                    if(value.TryGetValue<int>(out var narrow))return narrow;
-                }
-                throw new ArgumentException(AppText.L("対象フォルダが無効です。", "Invalid target folder."));
+                if(value.TryGetValue<long>(out var wide)&&wide>=1)return wide;
+                if(value.TryGetValue<int>(out var narrow)&&narrow>=1)return narrow;
             }
-            var ids=node.AsArray().Select(Root).ToArray();
-            if(ids.Length>256||ids.Any(n=>n<1)||ids.Distinct().Count()!=ids.Length)throw new ArgumentException(AppText.L("対象フォルダが無効です。", "Invalid target folder."));
-            roots=new JsonArray(ids.Order().Select(n=>(JsonNode?)JsonValue.Create(n)).ToArray());
+            throw new ArgumentException(error);
         }
+        static JsonArray? ParseIds(JsonNode? node, int maxCount, string error)
+        {
+            if(node is null)return null;
+            var ids=node.AsArray().Select(n=>PositiveId(n,error)).ToArray();
+            if(ids.Length>maxCount||ids.Distinct().Count()!=ids.Length)throw new ArgumentException(error);
+            return new JsonArray(ids.Order().Select(n=>(JsonNode?)JsonValue.Create(n)).ToArray());
+        }
+        var roots=ParseIds(scope["root_ids"],256,AppText.L("対象フォルダが無効です。", "Invalid target folder."));
         if(scope.ContainsKey("kind")&&scope["kind"] is null)throw new ArgumentException(AppText.L("対象の種類が無効です。", "Invalid target kind."));
-        var kind=scope["kind"]?.GetValue<string>()??"";var shelf=scope["shelf"]?.GetValue<string>();
-        if(kind is not ("" or "book" or "archive" or "compressed" or "image" or "video" or "audio" or "material")||shelf?.Length>80)throw new ArgumentException(AppText.L("対象条件が無効です。", "Invalid target filter."));
+        var rawKind=scope["kind"]?.GetValue<string>()??"";var shelf=scope["shelf"]?.GetValue<string>();
+        string kind;
+        if(rawKind=="")kind="";
+        else
+        {
+            var tokens=rawKind.Split(',');
+            if(tokens.Any(t=>!CanonicalQueryKinds.Contains(t))||tokens.Distinct().Count()!=tokens.Length)
+                throw new ArgumentException(AppText.L("対象条件が無効です。", "Invalid target filter."));
+            var tokenSet=new HashSet<string>(tokens);
+            kind=CanonicalKinds.All(tokenSet.Contains)||StorageKinds.All(tokenSet.Contains)
+                ? ""
+                : string.Join(",",CanonicalQueryKinds.Where(tokenSet.Contains));
+        }
+        if(shelf?.Length>80)throw new ArgumentException(AppText.L("対象条件が無効です。", "Invalid target filter."));
         string? bookPages=null;
         if(scope.ContainsKey("book_pages"))
         {
@@ -41,6 +57,21 @@ public static class PageChunkRequests
             if(bookPages is not ("cover_only" or "all_pages"))throw new ArgumentException(AppText.L("対象範囲が無効です。", "Invalid target scope."));
         }
         var result=new JsonObject{{"root_ids",roots},{"kind",kind},{"shelf",shelf}};
+        if(scope.ContainsKey("shelf_ids"))
+            result["shelf_ids"]=ParseIds(scope["shelf_ids"],64,AppText.L("対象棚が無効です。", "Invalid target shelves."));
+        if(scope.ContainsKey("shelf_filter_ids"))
+            result["shelf_filter_ids"]=ParseIds(scope["shelf_filter_ids"],64,AppText.L("絞り込み棚が無効です。", "Invalid shelf filter."));
+        if(scope.ContainsKey("tag"))
+        {
+            var tagNode=scope["tag"];
+            if(tagNode is null)result["tag"]=null;
+            else
+            {
+                var tag=tagNode.GetValue<string>().Trim();
+                if(tag.Length>60)throw new ArgumentException(AppText.L("対象タグが無効です。", "Invalid target tag."));
+                result["tag"]=tag.Length==0?null:tag;
+            }
+        }
         if(bookPages is not null)result["book_pages"]=bookPages;
         return result;
     }

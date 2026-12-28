@@ -60,11 +60,10 @@ class ThumbnailDisk:
 
     def _open_persistent(self):
         self.path = plain_path(self.path, missing=True)
-        for suffix in ('-wal', '-shm', '-journal'):
-            companion = Path(str(self.path) + suffix)
-            if companion.exists() or companion.is_symlink():
-                plain_path(companion).unlink()
-
+        # Validate before SQLite can recover a hot journal, outside the block
+        # that treats schema errors as permission to recreate the cache.
+        companions = [plain_path(str(self.path) + suffix, missing=True)
+                      for suffix in ('-wal', '-shm', '-journal')]
         needs_recreate = False
         db = None
         if self.path.exists() and self.path.stat().st_size > 0:
@@ -104,10 +103,11 @@ class ThumbnailDisk:
                 db = self.db = None
             if self.path.exists() or self.path.is_symlink():
                 plain_path(self.path).unlink()
-            for suffix in ('-wal', '-shm', '-journal'):
-                companion = Path(str(self.path) + suffix)
+            for companion in companions:
                 if companion.exists() or companion.is_symlink():
                     plain_path(companion).unlink()
+            for companion in companions:
+                plain_path(companion, missing=True)
 
         if db is None:
             db = self.db = sqlite3.connect(self.path, check_same_thread=False)
@@ -230,31 +230,60 @@ class ThumbnailDisk:
         budget = max(0, self.max_bytes - min(1024 * 1024, self.max_bytes // 4))
         if len(data) > budget:
             return
+        max_pages = max(1, self.max_bytes // 4096)
+        needed_pages = max(2, (len(data) + 4095) // 4096 + 4)
+
+        def evict_one():
+            nonlocal size, count
+            old = db.execute('SELECT key,length(png) FROM thumbs ORDER BY touched,key LIMIT 1').fetchone()
+            if old is None:
+                return False
+            db.execute('DELETE FROM thumbs WHERE key=?', (old[0],))
+            size -= old[1]
+            count -= 1
+            return True
+
         try:
             cache_key = self.key(key)
             # Eviction must observe reads which have not reached the disk yet.
             self._flush_touches(db)
-            existing = db.execute('SELECT length(png) FROM thumbs WHERE key=?', (cache_key,)).fetchone()
-            if existing is not None:
-                db.execute('DELETE FROM thumbs WHERE key=?', (cache_key,))
-                self._bytes = max(0, self._bytes - existing[0])
-                self._count = max(0, self._count - 1)
-            size, count = self._bytes, self._count
-            while size + len(data) > budget or count >= MAX_ENTRIES:
-                old = db.execute('SELECT key,length(png) FROM thumbs ORDER BY touched,key LIMIT 1').fetchone()
-                if old is None:
-                    break
-                db.execute('DELETE FROM thumbs WHERE key=?', (old[0],))
-                size -= old[1]
-                count -= 1
-            self._bytes = max(0, size)
-            self._count = max(0, count)
+            # Tick rebasing can commit, so finish it before any replacement.
             tick = self._next_tick(db)
-            db.execute('INSERT INTO thumbs VALUES(?,?,?,?,?)',
-                       (cache_key, data, hashlib.sha256(data).hexdigest(), tag, tick))
-            self._bytes += len(data)
-            self._count += 1
-            db.commit()
+            digest = hashlib.sha256(data).hexdigest()
+            for attempt in range(3):
+                # Only committed totals survive a rollback. Replay all deletes
+                # on retry, including extra LRU evictions for SQLite overhead.
+                size, count = self._bytes, self._count
+                try:
+                    existing = db.execute('SELECT length(png) FROM thumbs WHERE key=?', (cache_key,)).fetchone()
+                    if existing is not None:
+                        db.execute('DELETE FROM thumbs WHERE key=?', (cache_key,))
+                        size -= existing[0]
+                        count -= 1
+                    while size + len(data) > budget or count >= MAX_ENTRIES:
+                        if not evict_one():
+                            break
+                    while count:
+                        page_count = db.execute('PRAGMA page_count').fetchone()[0]
+                        free_pages = db.execute('PRAGMA freelist_count').fetchone()[0]
+                        if page_count - free_pages + needed_pages <= max_pages:
+                            break
+                        if not evict_one():
+                            break
+                    for _ in range(min(count, attempt * max(16, count // 10))):
+                        if not evict_one():
+                            break
+                    db.execute('INSERT INTO thumbs VALUES(?,?,?,?,?)',
+                               (cache_key, data, digest, tag, tick))
+                    db.commit()
+                    self._bytes, self._count = size + len(data), count + 1
+                    return
+                except sqlite3.OperationalError as err:
+                    db.rollback()
+                    code = getattr(err, 'sqlite_errorcode', None)
+                    full = (code & 0xff) == sqlite3.SQLITE_FULL if code is not None else 'full' in str(err).lower()
+                    if not full or attempt == 2:
+                        raise
         except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
             self.close(flush=False)
 

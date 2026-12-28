@@ -3,6 +3,7 @@ from library_index import TYPES
 
 QUERY_KINDS = frozenset(TYPES) | {'compressed'}
 CANONICAL_KINDS = ('book', 'image', 'video', 'audio', 'compressed', 'material')
+CANONICAL_QUERY_KINDS = ('book', 'image', 'video', 'audio', 'compressed', 'archive', 'material')
 
 
 def parse_kinds(kind):

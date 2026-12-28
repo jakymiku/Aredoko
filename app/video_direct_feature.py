@@ -85,7 +85,7 @@ class VideoDirectFeature:
 
     def search(self,query,**options):
         if not isinstance(query,str) or not 1<=len(query.strip())<=4096:raise ValueError('Invalid video query')
-        allowed={'view','root_id','root_ids','shelf','shelf_ids'}
+        allowed={'view','root_id','root_ids','shelf','shelf_ids','tag'}
         if set(options)-allowed-{'page','limit','cancelled','result_sink'}:raise ValueError('Invalid video search options')
         self.catalog.search(kind='video',limit=1,**{name:value for name,value in options.items() if name in allowed})
         return self._ensure().search(query,**options)

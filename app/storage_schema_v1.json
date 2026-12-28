@@ -932,6 +932,50 @@
         0
       ]
     ],
+    "ai_skipped_items": [
+      [
+        "item_id",
+        "INTEGER",
+        1,
+        null,
+        1
+      ],
+      [
+        "scope_kind",
+        "TEXT",
+        1,
+        null,
+        2
+      ],
+      [
+        "revision",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        "reason_code",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        "detail",
+        "TEXT",
+        1,
+        null,
+        0
+      ],
+      [
+        "skipped_at",
+        "TEXT",
+        1,
+        null,
+        0
+      ]
+    ],
     "ai_state": [
       [
         "id",
