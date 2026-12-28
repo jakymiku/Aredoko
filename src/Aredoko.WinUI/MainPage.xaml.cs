@@ -303,6 +303,7 @@ public sealed partial class MainPage : Page
         ToolTipService.SetToolTip(ActiveSearchScopeText,AppText.L("検索する場所：","Search location: ")+summary+(warning is null?"":$"\n{warning}"));
         ActiveSearchScopeBar.Visibility=selectedSearchRoots is null?Visibility.Collapsed:Visibility.Visible;
         ResetAllFoldersButton.Visibility=selectedSearchRoots is null?Visibility.Collapsed:Visibility.Visible;
+        UpdateShelfScopeLabel();
         UpdateClearSearchConditionsVisibility();
     }
     private async Task RefreshSearchRootsAsync()
@@ -632,8 +633,10 @@ public sealed partial class MainPage : Page
                 :method.IsAI?(query.Length==0?AppText.L("探したい内容を入力してください","Enter a description to search")
                     :result.SearchStatus=="unindexed"?AppText.L($"未作成（対象 {result.SearchCandidateTotal??0:N0}件）",$"Not indexed ({result.SearchCandidateTotal??0:N0} eligible)")
                     :result.SearchStatus=="out_of_scope"?AppText.L("対象外（0件）","Out of scope (0)")
+                    :result.GroupBoundary is null&&result.OtherTotal==0?AppText.L($"AI候補 {result.Total:N0}件",$"AI suggestions {result.Total:N0}")
                     :AppText.L($"AI候補 {result.Total:N0}件（上位 {result.LeadingTotal:N0} · 参考 {result.OtherTotal:N0}）",$"AI suggestions {result.Total:N0} (Top {result.LeadingTotal:N0} · More {result.OtherTotal:N0})"))
                 :Protocol.DescribePartial(result.PartialWords)+Protocol.DescribeExpansions(result.Expansions);
+            UpdateAIResultGroupAvailability(result,method,origin is not null,query);
             var noticeSeverity=scopeWarning is not null||result.PendingIndexRemaining is >0||(method.IsAI&&query.Length>0&&(result.SearchStatus is "unindexed" or "out_of_scope"||(result.SearchStatus=="partially_indexed"&&result.Total==0)))
                 ?InfoBarSeverity.Warning:InfoBarSeverity.Informational;
             Notice(method.IsPageText?AppText.L("ページ内一致","Page Text Matches"):method.IsTagCandidates?AppText.L("AIタグ候補","AI Tag Suggestions"):method.IsAI?AppText.L("AI検索","AI Search"):AppText.L("検索結果","Search Results"),summary+(scopeWarning is null?"":" "+scopeWarning),noticeSeverity,explanation);
@@ -2323,12 +2326,37 @@ public sealed partial class MainPage : Page
         AutomationProperties.SetName(Query,pageText?AppText.L("ページ内の文字を検索","Search text inside pages"):candidates?AppText.L("未承認タグの文字を検索","Search AI tag suggestions text"):method.IsAI?AppText.L("AI検索の文章","AI search description"):AppText.L("名前・タグ検索","Filename & tag search"));
         SimilarityBoundary.Visibility=!similar&&SearchMode.SelectedIndex is 2 or 3?Visibility.Visible:Visibility.Collapsed;
         AIResultGroup.Visibility=ai?Visibility.Visible:Visibility.Collapsed;
+        if(!ai||SearchMode.SelectedIndex is 2 or 3)
+        {
+            AIResultGroup.IsEnabled=true;
+            ToolTipService.SetToolTip(AIResultGroup,null);
+        }
         AIMatchedOnly.Visibility=ai?Visibility.Visible:Visibility.Collapsed;
+        UpdateShelfScopeLabel();
         Query.PlaceholderText=method.IsTagSemantic?AppText.L("例：青髪のツインテール（AIタグ候補の意味）","e.g. blue twin-tail hair (AI tag suggestion meaning)"):pageText?AppText.L("ページ内の文字を入力","Enter text inside pages"):candidates?AppText.L("AIタグ候補の文字を入力（空欄で全件）","Enter AI tag suggestion text (blank for all)"):method.IsAI?AppText.L("覚えている内容を文章で（例：夕焼けの海）","Describe what you remember (e.g. ocean at sunset)"):AppText.L("名前・タグで検索（Ctrl+F）","Search filenames & tags (Ctrl+F)");
         SearchMethodHint.Text=similar?(directVideoAudioSimilarity?AppText.L("保存済みの動画内音声から、音の特徴が似た動画を探しています。一致区間から再生できます。検索語の入力や「検索」で通常の検索に戻ります。","Finding videos with similar indexed audio. Play starts from the matching segment. Enter a query or click Search to return."):directVideoSimilarity?AppText.L("作成済みの動画データから内容が似た候補を探しています。動画内の音は対象外です。検索語の入力や「検索」で通常の検索に戻ります。","Finding videos with similar indexed visual scenes (audio not included). Enter a query or click Search to return."):directAudioSimilarity?AppText.L("作成済みの音声の内容・特徴から似た候補を探しています。検索語の入力や「検索」で通常の検索に戻ります。","Finding similar audio from indexed content. Enter a query or click Search to return."):similarityOriginMs is not null?AppText.L("指定した再生時刻の場面から、画像・本・動画の視覚的に似た候補を探しています。種類の絞り込みも適用できます。","Finding visually similar images, books, and videos from this video moment. Type filters apply."):similarityOrigin?.Kind=="video"?AppText.L("動画の代表場面から、画像・本・動画の似た候補を探しています。種類の絞り込みも適用できます。","Finding visually similar images, books, and videos from this video's key frame. Type filters apply."):similarityOrigin?.Kind=="audio"?AppText.L("音声・音楽の音響特徴から似た候補を探しています。検索語の入力や「検索」で通常の検索に戻ります。","Finding similar songs/audio by acoustic features. Enter a query or click Search to return."):AppText.L("画像・表紙の見た目から、画像・本・動画の似た候補を探しています。種類の絞り込みも適用できます。","Finding visually similar images, books, and videos from this image or cover. Type filters apply.")):SearchModeDescription(SearchMode.SelectedIndex);
         ToolTipService.SetToolTip(SearchMode,SearchMethodHint.Text);
         AutomationProperties.SetHelpText(SearchMode,SearchMethodHint.Text);
         UpdateClearSearchConditionsVisibility();
+    }
+    private void UpdateAIResultGroupAvailability(SearchResponse result,SearchMethod method,bool hasOrigin,string query)
+    {
+        if(AIResultGroup is null)return;
+        var noSplit=method.IsAI&&!method.IsDirectContent&&!method.IsTagSemantic&&!hasOrigin&&!string.IsNullOrWhiteSpace(query)
+            &&result.ScoreKind=="reciprocal-rank"&&result.GroupBoundary is null&&result.OtherTotal==0;
+        if(noSplit)
+        {
+            var prev=populating;populating=true;
+            try{if(AIResultGroup.SelectedIndex!=0)AIResultGroup.SelectedIndex=0;}
+            finally{populating=prev;}
+            AIResultGroup.IsEnabled=false;
+            ToolTipService.SetToolTip(AIResultGroup,AppText.L("一致率（総合）モードでは候補の自動区切りはありません（すべて表示中）","Combined ranking mode does not split candidates into groups (showing all results)."));
+        }
+        else
+        {
+            AIResultGroup.IsEnabled=true;
+            ToolTipService.SetToolTip(AIResultGroup,null);
+        }
     }
     private async void EmptyOpenFolders_Click(object sender,RoutedEventArgs e)=>await OpenFolderHubAsync();
     private static string SearchModeDescription(int index)=>index switch

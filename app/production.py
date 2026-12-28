@@ -61,6 +61,9 @@ class ProductionCatalog(Catalog):
         self._result_generation = 0
         self._page_generation = 0
         self._result_generation_lock = threading.RLock()
+        self._reader_lock = threading.Lock()
+        self._reader_db = None
+        self._searches = 0
         # Never reinterpret an existing fictional demo database as a real library.
         if Path(path).exists() and Path(path).stat().st_size > 0:
             with closing(sqlite3.connect(path)) as db:
@@ -122,7 +125,7 @@ class ProductionCatalog(Catalog):
         self.sync_index()
 
     @contextmanager
-    def connect(self):
+    def connect(self, *, shared=None):
         # Observe query-affecting writes at the shared connection boundary.
         # View/position writes and background page-snapshot indexing leave
         # literal/history/semantic frozen results intact.
@@ -141,7 +144,10 @@ class ProductionCatalog(Catalog):
             return sqlite3.SQLITE_OK
         fenced=ConnectionWriteFence(self.writer_fence,observe)
         try:
-            with super().connect() as db:
+            with (super().connect() if shared is None else shared) as db:
+                db.execute('PRAGMA synchronous=NORMAL')
+                db.execute('PRAGMA cache_size=-16384')
+                db.execute('PRAGMA temp_store=MEMORY')
                 db.set_authorizer(fenced.authorize)
                 before = db.total_changes
                 try:
@@ -172,6 +178,28 @@ class ProductionCatalog(Catalog):
         with self._result_generation_lock:
             return self._state_epoch, self._result_generation
 
+    @contextmanager
+    def search_monitor(self):
+        # data_version ignores commits on its own connection. Only the two
+        # reader operations below share this handle, serialized with sampling.
+        # Even an external commit between two page turns remains observable.
+        with self._reader_lock:
+            if self._reader_db is None:
+                self._reader_db = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
+                self._reader_db.row_factory = sqlite3.Row
+            self._searches += 1
+        def version():
+            with self._reader_lock:
+                return self.result_generation(), self._reader_db.execute('PRAGMA data_version').fetchone()[0]
+        try:
+            yield version
+        finally:
+            with self._reader_lock:
+                self._searches -= 1
+                if not self._searches:
+                    self._reader_db.close()
+                    self._reader_db = None
+
     def page_generation(self):
         with self._result_generation_lock:
             return self._page_generation
@@ -185,7 +213,14 @@ class ProductionCatalog(Catalog):
                 rows = db.execute('SELECT l.id,l.relative_path,l.kind,m.item_id,i.title AS item_title,i.kind AS item_kind,r.default_shelf,r.path FROM library_locations l '
                                   'JOIN library_roots r ON r.id=l.root_id '
                                   'LEFT JOIN item_locations m ON m.location_id=l.id '
-                                  'LEFT JOIN items i ON i.id=m.item_id'+(' WHERE l.root_id=?' if root_id is not None else ''),() if root_id is None else (root_id,)).fetchall()
+                                  'LEFT JOIN items i ON i.id=m.item_id WHERE '+
+                                  ('l.root_id=? AND ' if root_id is not None else '')+
+                                  # Relative paths use POSIX separators. Check the last
+                                  # component, including folder books, inside SQLite.
+                                  # A root book derives its title from the root path.
+                                  "(i.id IS NULL OR i.kind<>l.kind OR l.relative_path='./' OR "
+                                  "instr(i.title,'/') OR substr('/'||rtrim(l.relative_path,'/'),-length(i.title)-1)<>'/'||i.title)",
+                                  () if root_id is None else (root_id,))
                 for row in rows:
                     title = (folder_title(row['path'], row['relative_path']) if is_folder_book(row['relative_path'])
                              else Path(row['relative_path']).name)
@@ -262,9 +297,10 @@ class ProductionCatalog(Catalog):
             alternatives,expansions=self.terms.expand(terms,db)
             where, values = ["l.status='present'",'l.root_id IN (SELECT id FROM library_roots WHERE enabled=1)'], []
             # Exclusions apply immediately, including before the next scan.
-            rules={r['id']:tuple(json.loads(r['excludes_json'])) for r in db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1')}
+            rules={r['id']:tuple(json.loads(r['excludes_json'])) if r['excludes_json']!='[]' else ()
+                   for r in db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1')}
             relevant_ids=rules.keys() if selected_roots is None else selected_roots
-            matchers={rid:_exclude_matcher(rules[rid]) for rid in relevant_ids}
+            matchers={rid:_exclude_matcher(rules[rid]) for rid in relevant_ids if rules[rid]}
             excluded_roots=[rid for rid,matcher in matchers.items() if matcher is not None]
             if excluded_roots:
                 db.create_function('aredoko_location_visible',2,lambda root,path:int(root in rules and (matchers.get(root) is None or not matchers[root](path))),deterministic=True)
@@ -288,8 +324,12 @@ class ProductionCatalog(Catalog):
             where.extend(shelf_where);values.extend(shelf_values)
             where.extend(tag_where);values.extend(tag_values)
             where.extend({'favorites':['i.favorite=1'],'unreviewed':['i.reviewed=0'],
-                          'shelf':["i.shelf<>''"],'history':['EXISTS(SELECT 1 FROM view_history h WHERE h.item_id=i.id)'],'all':[]}[view])
-            clause=self.JOIN+' WHERE '+' AND '.join(where)
+                          'shelf':["i.shelf<>''"],'history':[],'all':[]}[view])
+            join=self.JOIN
+            if view=='history':
+                join=(' FROM view_history h INDEXED BY view_history_recent CROSS JOIN items i ON i.id=h.item_id '
+                      'CROSS JOIN item_locations m ON m.item_id=i.id CROSS JOIN library_locations l ON l.id=m.location_id ')
+            clause=join+' WHERE '+' AND '.join(where)
             total=db.execute('SELECT count(*)'+clause,values).fetchone()[0]
             has_shelves=db.execute('SELECT 1 FROM item_shelves LIMIT 1').fetchone() is not None
             fields=self.FIELDS if has_shelves else self.FIELDS_NO_SHELVES
@@ -300,19 +340,21 @@ class ProductionCatalog(Catalog):
                 # Filters still apply unchanged; longer matched spellings first, then id.
                 required=len(terms)-1
                 where[where.index('aredoko_match(i.title,i.tags)>=0')]=f'aredoko_cover(i.title,i.tags)>={required}'
-                clause=self.JOIN+' WHERE '+' AND '.join(where)
+                clause=join+' WHERE '+' AND '.join(where)
                 total=db.execute('SELECT count(*)'+clause,values).fetchone()[0]
                 # An empty fallback stays an ordinary empty result, so the UI
                 # never claims to show partial matches it does not have.
                 partial={'words':len(terms),'required':required} if total else None
                 select='SELECT '+fields+clause
-                order=(' ORDER BY (SELECT opened_ns FROM view_history h WHERE h.item_id=i.id) DESC, i.id DESC' if view=='history' else ' ORDER BY aredoko_specific(i.title,i.tags) DESC, i.id')
+                order=' ORDER BY aredoko_specific(i.title,i.tags) DESC, i.id'
             elif expansions:
                 select=f'SELECT {fields},aredoko_match(i.title,i.tags) AS direct_hits'+clause
-                order=(' ORDER BY (SELECT opened_ns FROM view_history h WHERE h.item_id=i.id) DESC, i.id DESC' if view=='history' else ' ORDER BY direct_hits DESC, aredoko_specific(i.title,i.tags) DESC, i.id')
+                order=' ORDER BY direct_hits DESC, aredoko_specific(i.title,i.tags) DESC, i.id'
             else:
                 select='SELECT '+fields+clause
-                order=(' ORDER BY (SELECT opened_ns FROM view_history h WHERE h.item_id=i.id) DESC, i.id DESC' if view=='history' else ' ORDER BY i.id')
+                order=' ORDER BY i.id'
+            if view=='history':
+                order=' ORDER BY h.opened_ns DESC, h.item_id DESC'
             def reply(rows,number):
                 items=[self.item(r) for r in rows]
                 if terms:
@@ -442,7 +484,7 @@ class ProductionCatalog(Catalog):
         with self._guard:
             if generation is None and self._history_requires_generation or generation is not None and (type(generation) is not str or generation != self._history_generation):
                 raise HistoryChanged('History generation changed')
-            with self.connect() as db:
+            with self._reader_lock, self.connect(shared=self._reader_db) as db:
                 db.execute('BEGIN IMMEDIATE')
                 row=db.execute('SELECT l.status,l.relative_path,r.enabled,r.excludes_json FROM item_locations m JOIN library_locations l ON l.id=m.location_id JOIN library_roots r ON r.id=l.root_id WHERE m.item_id=?',(item_id,)).fetchone()
                 if row is None or not row['enabled'] or row['status']!='present' or _excluded(row['relative_path'],tuple(json.loads(row['excludes_json']))):raise KeyError(item_id)
@@ -480,7 +522,7 @@ class ProductionCatalog(Catalog):
             manifest=previews.manifest(item_id)
             if revision != manifest['revision']:raise ReaderChanged('Archive changed')
             if page >= manifest['page_count']:raise ValueError('Invalid reading page')
-            with self.connect() as db:
+            with self._reader_lock, self.connect(shared=self._reader_db) as db:
                 db.execute('INSERT INTO reader_progress(item_id,revision,page,mode) VALUES(?,?,?,?) '
                     'ON CONFLICT(item_id) DO UPDATE SET revision=excluded.revision,page=excluded.page,mode=excluded.mode',
                     (item_id,revision,page,mode))
@@ -707,7 +749,7 @@ class ProductionCatalog(Catalog):
         self._scan_ai_error=state.get('error','')
         self._scan_ai_counts=(state.get('processed',0),state.get('total',0))
 
-    def start_scan(self, root_id=None, mode='list', *, root_ids=None, after_scan=None):
+    def start_scan(self, root_id=None, mode='list', *, root_ids=None, after_scan=None, finished=None):
         if mode not in SCAN_MODES:
             raise ValueError('Invalid scan mode')
         if (root_id is None) == (root_ids is None):
@@ -743,7 +785,12 @@ class ProductionCatalog(Catalog):
             with self.connect() as db:
                 job=db.execute("INSERT INTO scan_jobs(root_id,state) VALUES(?,'running')",(target_roots[0],)).lastrowid
             self._scan_job_id=job
-            self._worker=threading.Thread(target=self._scan,args=(job,tuple(target_roots),mode,after_scan or self.ai_scan_hook),daemon=True)
+            hook=after_scan or self.ai_scan_hook
+            def run():
+                try:self._scan(job,tuple(target_roots),mode,hook)
+                finally:
+                    if finished is not None:finished.set()
+            self._worker=threading.Thread(target=run,daemon=True)
             self._worker.start()
             return {'job_id':job,'mode':mode,'stage':'list','root_ids':list(target_roots)}
 

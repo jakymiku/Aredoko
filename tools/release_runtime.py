@@ -1,6 +1,8 @@
 """Offline release inventory validation. Integrity is not a publisher signature."""
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 import hashlib
 import json
 import os
@@ -21,15 +23,63 @@ REQUIRED_FILES = {'bin/Aredoko.WinUI.exe', 'bin/Aredoko.WinUI.dll', 'bin/Aredoko
                   'tools/launch_release.py', 'tools/release_runtime.py', 'tools/probe_release_runtime.py'}
 
 
-def digest(path, *, progress=None):
+_launch_bin = ContextVar('launch_bin', default=None)
+
+
+@contextmanager
+def launch_hashes(root):
+    """Share bin hashes only while Windows denies writes and replacement."""
+    pinned = {}
+    token = _launch_bin.set((root / 'bin', pinned) if os.name == 'nt' else None)
+    try:
+        yield
+    finally:
+        _launch_bin.reset(token)
+        for stream, _ in pinned.values():
+            stream.close()
+
+
+def _hash_stream(stream, progress):
     result = hashlib.sha256()
-    with path.open('rb') as stream:
-        while True:
-            if progress is not None:progress.check_cancelled()
-            block = stream.read(1024 * 1024)
-            if not block:break
-            result.update(block)
+    while True:
+        if progress is not None:progress.check_cancelled()
+        block = stream.read(1024 * 1024)
+        if not block:break
+        result.update(block)
     return result.hexdigest()
+
+
+def digest(path, *, progress=None):
+    session = _launch_bin.get()
+    if session is None or not path.is_relative_to(session[0]):
+        with path.open('rb') as stream:
+            return _hash_stream(stream, progress)
+    import _winapi
+    import msvcrt
+    pinned = session[1]
+    if path in pinned:
+        stream, checksum = pinned[path]
+        if not os.path.samestat(os.fstat(stream.fileno()), plain_path(path).lstat()):
+            raise ValueError('Portable file replaced during startup')
+        return checksum
+    # FILE_SHARE_READ only, FILE_FLAG_OPEN_REPARSE_POINT. Hold the very handle
+    # whose bytes were hashed through both independent portable receipt checks.
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 0x00200000, 0)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+    stream = os.fdopen(fd, 'rb')
+    try:
+        if not os.path.samestat(os.fstat(fd), plain_path(path).lstat()):
+            raise ValueError('Portable file replaced during startup')
+        checksum = _hash_stream(stream, progress)
+        pinned[path] = (stream, checksum)
+        return checksum
+    except BaseException:
+        stream.close()
+        raise
 
 
 def ordinary_tree(root):
@@ -179,18 +229,24 @@ def verify_release(root, *, progress=None):
     control = progress if progress is not None else StartupProgress()
     with control.phase('manifest'):
         root, data, entries, expected, total = _manifest(root, control)
-    # Validate metadata serially first; hash EVERY listed file exactly once.
+    _verify_files(root, entries, total, progress)
+    with control.phase('inventory'):
+        _verify_inventory(root, data, entries, expected, total, progress)
+    return data
+
+
+def _verify_files(root, entries, total, progress):
+    control = progress if progress is not None else StartupProgress()
     # A batch bounds queued futures on Python 3.11 as well as newer interpreters.
+    def verify(item, context):
+        context.run(_verify_file, root, item, progress=progress)
     with control.phase('file_hashes', files=len(entries), bytes=total):
         with ThreadPoolExecutor(max_workers=VERIFY_WORKERS) as executor:
             for start in range(0, len(entries), VERIFY_BATCH):
                 control.check_cancelled()
                 batch = entries[start:start + VERIFY_BATCH]
-                for item, _ in zip(batch, executor.map(lambda item: _verify_file(root, item, progress=progress), batch)):
+                for item, _ in zip(batch, executor.map(verify, batch, (copy_context() for _ in batch))):
                     control.advance(files=1, bytes=item['bytes'])
-    with control.phase('inventory'):
-        _verify_inventory(root, data, entries, expected, total, progress)
-    return data
 
 
 def _verify_inventory(root, data, entries, expected, total, progress, *, actual=None):

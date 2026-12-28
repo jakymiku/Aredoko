@@ -460,8 +460,8 @@ class LibraryIndex:
                 new_status = 'excluded' if _excluded(item['relative_path'], patterns) or (not row['recursive'] and item['relative_path']!='./' and '/' in item['relative_path']) else 'missing'
                 if new_status != item['status']:
                     counts[new_status] += 1
-                if not dry_run:
-                    db.execute('UPDATE library_locations SET status=? WHERE id=?', (new_status, item['id']))
+                    if not dry_run:
+                        db.execute('UPDATE library_locations SET status=? WHERE id=?', (new_status, item['id']))
             if not dry_run:
                 db.execute('UPDATE library_roots SET last_scanned_at=? WHERE id=?', (seen, root_id))
             # TEMP table is connection-scoped, and dry-run has no persisted writes.
@@ -485,6 +485,6 @@ class LibraryIndex:
             dirty = (old['kind'] != kind or old['size_bytes'] != size or
                      old['mtime_ns'] != mtime_ns or old['status'] != 'present')
             counts['changed' if dirty else 'unchanged'] += 1
-            if not dry_run:
+            if dirty and not dry_run:
                 db.execute('UPDATE library_locations SET kind=?,size_bytes=?,mtime_ns=?,status=?,last_seen_at=? '
                            'WHERE id=?', (kind, size, mtime_ns, 'present', seen, old['id']))

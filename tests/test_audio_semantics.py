@@ -37,7 +37,7 @@ class DummyEncoder:
         self.profile = DEFAULT_PROFILE
         self.dimension = dimension
         self.available = True
-        self.resident = True
+        self.resident = False  # InferenceOwnership registers an inactive encoder.
         self.calls = []
 
     def encode(self, operation, text):

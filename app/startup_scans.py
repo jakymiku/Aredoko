@@ -1,5 +1,5 @@
 """One backend-owned startup queue after the frontend's first rendered screen."""
-import threading,time
+import threading
 
 
 class StartupScans:
@@ -21,9 +21,10 @@ class StartupScans:
                     self.worker=threading.Thread(target=self._run,daemon=True,name='aredoko-startup-scan');self.worker.start()
         return self.state()
     def _run_root(self,root,mode):
+        finished=threading.Event()
         while not self.cancelled.is_set():
             try:
-                reply=self.catalog.start_scan(root,mode=mode);break
+                reply=self.catalog.start_scan(root,mode=mode,finished=finished);break
             except ValueError:
                 # Manual scans win; do not cancel or duplicate their work.
                 worker=self.catalog._worker
@@ -32,11 +33,12 @@ class StartupScans:
         else:return None
         job=reply['job_id']
         with self.guard:self.current_job=job
-        while True:
-            if self.cancelled.is_set():self.catalog.cancel_scan(expected_job_id=job)
-            status=self.catalog.scan_state(job)
-            if status.get('stage') not in ('list','ai') and status['state'] not in ('running','cancelling'):break
-            time.sleep(.05)
+        # cancel() forwards subsequent requests directly to the owned job.
+        if self.cancelled.is_set():self.catalog.cancel_scan(expected_job_id=job)
+        finished.wait()
+        status=self.catalog.scan_state(job)
+        if status.get('stage') in ('list','ai') or status['state'] in ('running','cancelling'):
+            raise RuntimeError('Scan ended without publishing a result')
         failed=status['state']=='failed' or status.get('ai_state') in ('failed','error','unknown')
         return {'root_id':root,'mode':mode,'state':'failed' if failed else status['state'],
                 'ai_state':status.get('ai_state','none'),'discovered':status.get('discovered',0),

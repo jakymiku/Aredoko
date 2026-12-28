@@ -115,5 +115,18 @@ static class AuditRegressionTests
             check(AppText.TranslateBackend("設定は保存済みです。状態の再確認が必要です。") == "Settings saved. Status refresh is required.", "UiStrings translates ai_setup_jobs post-save message");
         }
         finally { AppText.Apply(prevLang); }
+
+        // Wave 5.2 U04: FolderScopeDescriber.DescribeShelfIntersection warns on disjoint or partial AI shelf scope overlap.
+        var shelves = new[] { new ShelfDescriptor(1, "棚A", 2, null), new ShelfDescriptor(2, "棚B", 3, null), new ShelfDescriptor(3, "棚C", 1, null) };
+        var scopeIds = JsonNode.Parse("""{"root_ids":null,"kind":"","shelf":null,"shelf_ids":[1,2]}""")!.AsObject();
+        check(FolderScopeDescriber.DescribeShelfIntersection(shelves, null, scopeIds) is null, "DescribeShelfIntersection null when no UI shelf filter");
+        check(FolderScopeDescriber.DescribeShelfIntersection(shelves, [1], scopeIds) is null, "DescribeShelfIntersection null on full overlap");
+        var partialWarn = FolderScopeDescriber.DescribeShelfIntersection(shelves, [1, 3], scopeIds);
+        check(partialWarn is not null && partialWarn.Contains("1/2"), "DescribeShelfIntersection reports partial overlap");
+        var disjointWarn = FolderScopeDescriber.DescribeShelfIntersection(shelves, [3], scopeIds);
+        check(disjointWarn is not null && disjointWarn.Contains("0"), "DescribeShelfIntersection warns on disjoint shelf_ids");
+        var unshelvedScope = JsonNode.Parse("""{"root_ids":null,"kind":"","shelf":""}""")!.AsObject();
+        var unshelvedWarn = FolderScopeDescriber.DescribeShelfIntersection(shelves, [1], unshelvedScope);
+        check(unshelvedWarn is not null && unshelvedWarn.Contains("0"), "DescribeShelfIntersection warns when AI scope is unshelved-only");
     }
 }

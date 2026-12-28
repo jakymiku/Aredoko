@@ -188,8 +188,13 @@ class ActivationLifecycleTests(unittest.TestCase):
             children[0].wait(timeout=5)
             return frontend
         frontend.poll.return_value = None
+        backend = self.backend()
+        if os.name == 'nt':
+            # Kill the server itself. Killing the Windows venv redirector
+            # leaves its interpreter holding the fixture lease until stdin EOF.
+            backend[0] = sys._base_executable
         with patch('launch_release.subprocess.Popen', side_effect=spawn), self.assertRaisesRegex(RuntimeError, 'stopped unexpectedly'):
-            self.session(app_factory=start)
+            self.session(backend=backend, app_factory=start)
         frontend.terminate.assert_called_once();frontend.wait.assert_called_once();frontend.close.assert_called_once()
         self.assert_released()
 

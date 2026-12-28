@@ -18,6 +18,8 @@ using Microsoft.Win32.SafeHandles;
 internal sealed class Bootstrap : Form
 {
     const string Format="aredoko-startup-pipe-v1";
+    const string CPythonSha512="DmZ5KLtPGVc8bNiPZRM7LgeyQ6XHFvM1tWqma7nsb4IyglbSLDop4joCdqxcam14YhH+q1JIkK0eVmKRlsaynA==";
+    const string PillowSha256="1cca606cd25738df4ed873d5ad46bbdb3d83b5cbca291f6b4ff13a4df6b0bbe8";
     readonly string session=Guid.NewGuid().ToString("N");
     readonly bool smoke;
     readonly Label stage=new Label(), count=new Label();
@@ -25,6 +27,7 @@ internal sealed class Bootstrap : Form
     readonly Button cancel=new Button(), logs=new Button();
     readonly object inputLock=new object();
     Stream input;
+    Thread ownerThread;
     bool helloSent;
     volatile bool cancelRequested, interactive, finished;
     volatile bool awaitingConsent;
@@ -52,12 +55,22 @@ internal sealed class Bootstrap : Form
                 {try{LocalDataRoot(invalid);return 2;}catch(IOException){}}
                 if(LocalDataRoot(Path.GetTempPath())!=Path.GetFullPath(Path.GetTempPath()))return 2;
                 if(!IsSharingViolation(new IOException("busy",unchecked((int)0x80070020)))||IsSharingViolation(new IOException("other",unchecked((int)0x80070002))))return 2;
+                if(String.IsNullOrEmpty(Native.CanonicalPath(Path.GetTempPath())))return 2;
                 return 0;
             }catch{return 2;}
         }
         if(args.Length>1||(args.Length==1&&args[0]!="--startup-check"))return 2;
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-        var form=new Bootstrap(args.Length==1);Application.Run(form);return form.failed?2:0;
+        var form=new Bootstrap(args.Length==1);Application.Run(form);form.WaitForOwnerExit();return form.failed||!form.finished?2:0;
+    }
+    void WaitForOwnerExit()
+    {
+        var thread=ownerThread;
+        if(thread!=null&&thread.IsAlive)
+        {
+            CancelStartup();
+            thread.Join(5000);
+        }
     }
     static bool IsDarkTheme()
     {
@@ -168,7 +181,7 @@ internal sealed class Bootstrap : Form
             if(!allowClose&&!finished){if(cancelRequested&&!interactive){allowClose=true;return;}e.Cancel=true;CancelStartup();}
         };
         // Rendering and the message pump precede all filesystem/runtime work.
-        Shown+=delegate { Refresh();new Thread(Run){IsBackground=true,Name="Aredoko owner"}.Start(); };
+        Shown+=delegate { Refresh();ownerThread=new Thread(Run){IsBackground=true,Name="Aredoko owner"};ownerThread.Start(); };
         timer.Interval=1000;timer.Tick+=delegate {
             if(!finished&&!interactive&&!cancelRequested&&!awaitingConsent&&(Stopwatch.GetTimestamp()-lastFrame)/(double)Stopwatch.Frequency>180)
             {stage.Text=L("準備に時間がかかっています。終了処理を待っています。","Startup is taking too long. Waiting for shutdown.");CancelStartup();}
@@ -271,6 +284,7 @@ internal sealed class Bootstrap : Form
             child.StartInfo.EnvironmentVariables["PYTHONUTF8"]="1";
             child.StartInfo.EnvironmentVariables["AREDOKO_SETUP_CANCEL"]=setupCancelPath;
             var logLock=new object();
+            bool logActive=true;
             DataReceivedEventHandler record=delegate(object sender,DataReceivedEventArgs line) {
                 if(line.Data==null)return;
                 Interlocked.Exchange(ref lastFrame,Stopwatch.GetTimestamp());
@@ -285,7 +299,7 @@ internal sealed class Bootstrap : Form
                     return;
                 }
                 var bytes=Encoding.UTF8.GetBytes(line.Data+Environment.NewLine);
-                lock(logLock){log.Write(bytes,0,bytes.Length);log.Flush();}
+                lock(logLock){if(logActive){log.Write(bytes,0,bytes.Length);log.Flush();}}
             };
             child.OutputDataReceived+=record;child.ErrorDataReceived+=record;
             child.Start();child.BeginOutputReadLine();child.BeginErrorReadLine();
@@ -305,6 +319,8 @@ internal sealed class Bootstrap : Form
             }
             if(!child.HasExited)child.WaitForExit(2000);
             if(child.HasExited)child.WaitForExit();
+            lock(logLock){logActive=false;}
+            child.OutputDataReceived-=record;child.ErrorDataReceived-=record;
             if(cancelRequested)throw new OperationCanceledException();
             if(child.ExitCode!=0)throw new IOException(L(operation+"に失敗しました。ログを確認してください。",operation+" failed. Please check the log."));
         }
@@ -376,6 +392,31 @@ internal sealed class Bootstrap : Form
         return choice==DialogResult.OK;
     }
 
+    static void QuarantineFile(string path,string suffix)
+    {
+        if(!File.Exists(path))return;
+        if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException(L("リンクを含むファイルは修復できません。保存先を確認してください。","Cannot repair a linked artifact file."));
+        File.Move(path,path+".broken-"+suffix);
+    }
+
+    static bool VerifyPinnedArtifact(string path,bool isCPython)
+    {
+        try
+        {
+            Ordinary(path,false);
+            using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+            using(var sha=isCPython?(HashAlgorithm)SHA512.Create():SHA256.Create())
+            {
+                var hash=sha.ComputeHash(stream);
+                var actual=isCPython?Convert.ToBase64String(hash):BitConverter.ToString(hash).Replace("-","").ToLowerInvariant();
+                return actual==(isCPython?CPythonSha512:PillowSha256);
+            }
+        }
+        catch(IOException){return false;}
+        catch(UnauthorizedAccessException){return false;}
+    }
+
     static void QuarantineDirectory(string path,string suffix)
     {
         if(!Directory.Exists(path))return;
@@ -404,6 +445,16 @@ internal sealed class Bootstrap : Form
                 if(!Native.GetFileInformationByHandle(owner.SafeFileHandle,out ownerInfo)||ownerInfo.Links!=1||(ownerInfo.Attributes&0x400)!=0)
                     throw new IOException(L("基本環境の保存先を確認できません。","Could not verify the base runtime location."));
                 if(cancelRequested)throw new OperationCanceledException();
+                if(File.Exists(package)&&!VerifyPinnedArtifact(package,true))
+                {
+                    if(smoke)throw new IOException(L("取得済みのPythonパッケージが破損しています。通常のAredoko.exeから再取得してください。","Cached Python package is damaged. Launch Aredoko.exe normally to re-download."));
+                    QuarantineFile(package,session);
+                }
+                if(File.Exists(wheel)&&!VerifyPinnedArtifact(wheel,false))
+                {
+                    if(smoke)throw new IOException(L("取得済みの画像処理ライブラリが破損しています。通常のAredoko.exeから再取得してください。","Cached Pillow wheel is damaged. Launch Aredoko.exe normally to re-download."));
+                    QuarantineFile(wheel,session);
+                }
                 if(!File.Exists(package)||!File.Exists(wheel))
                 {
                     if(smoke)throw new IOException(L("基本環境が未導入です。通常のAredoko.exeから準備してください。","Base runtime is not installed. Launch Aredoko.exe normally first."));
@@ -605,6 +656,14 @@ internal sealed class Bootstrap : Form
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool GetExitCodeProcess(IntPtr process,out uint code);
         [DllImport("kernel32.dll",SetLastError=true)]internal static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileInfo info);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder image,ref uint size);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]static extern uint GetLongPathNameW(string shortPath,StringBuilder longPath,uint bufferSize);
+        internal static string CanonicalPath(string path)
+        {
+            var full=Path.GetFullPath(path);
+            var buffer=new StringBuilder(32768);
+            uint len=GetLongPathNameW(full,buffer,(uint)buffer.Capacity);
+            return len>0&&len<buffer.Capacity?buffer.ToString():full;
+        }
         static void Check(bool success){if(!success)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
         internal static IntPtr Start(string exe,string command,string cwd,IntPtr stderr,out Stream input,out Stream output)
         {
@@ -624,7 +683,7 @@ internal sealed class Bootstrap : Form
                 Check(CreateProcessW(exe,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,true,0x08080000,IntPtr.Zero,cwd,ref start,out pi));
                 // Retain the creation handle directly and verify the resolved executable path.
                 var image=new StringBuilder(32768);uint count=32768;Check(QueryFullProcessImageNameW(pi.Process,0,image,ref count));
-                if(!String.Equals(Path.GetFullPath(image.ToString()),Path.GetFullPath(exe),StringComparison.OrdinalIgnoreCase))throw new IOException(L("起動した実行環境を確認できません。","Could not verify the started Python process."));
+                if(!String.Equals(CanonicalPath(image.ToString()),CanonicalPath(exe),StringComparison.OrdinalIgnoreCase))throw new IOException(L("起動した実行環境を確認できません。","Could not verify the started Python process."));
                 input=new FileStream(new SafeFileHandle(parentIn,true),FileAccess.Write);parentIn=IntPtr.Zero;
                 output=new FileStream(new SafeFileHandle(parentOut,true),FileAccess.Read);parentOut=IntPtr.Zero;
                 var result=pi.Process;pi.Process=IntPtr.Zero;return result;

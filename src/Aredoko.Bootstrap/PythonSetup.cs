@@ -45,6 +45,47 @@ internal static class PythonSetup
         }
     }
 
+    static void DirectoryGuardCached(string path, HashSet<string> verifiedDirs)
+    {
+        var full = Path.GetFullPath(path);
+        if(verifiedDirs.Contains(full)) return;
+        var pending = new List<string>();
+        for(var current = full; current != null; current = Path.GetDirectoryName(current))
+        {
+            if(verifiedDirs.Contains(current)) break;
+            var attributes = File.GetAttributes(current);
+            if((attributes & FileAttributes.ReparsePoint) != 0 || (attributes & FileAttributes.Directory) == 0)
+                throw new IOException("Runtime parent must be an ordinary directory without links.");
+            pending.Add(current);
+        }
+        foreach(var dir in pending) verifiedDirs.Add(dir);
+    }
+
+    static bool StreamsEqual(Stream source, Stream target, byte[] srcBuf, byte[] dstBuf)
+    {
+        while(true)
+        {
+            int srcRead = ReadFull(source, srcBuf);
+            int dstRead = ReadFull(target, dstBuf);
+            if(srcRead != dstRead) return false;
+            if(srcRead == 0) return true;
+            for(int i = 0; i < srcRead; i++)
+                if(srcBuf[i] != dstBuf[i]) return false;
+        }
+    }
+
+    static int ReadFull(Stream stream, byte[] buffer)
+    {
+        int total = 0;
+        while(total < buffer.Length)
+        {
+            int n = stream.Read(buffer, total, buffer.Length - total);
+            if(n == 0) break;
+            total += n;
+        }
+        return total;
+    }
+
     static void DirectoryGuard(string path)
     {
         for(var current = Path.GetFullPath(path); current != null; current = Path.GetDirectoryName(current))
@@ -216,6 +257,9 @@ internal static class PythonSetup
             using(var zip = new ZipArchive(input, ZipArchiveMode.Read, true))
             {
                 var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var verifiedDirs = verify ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+                byte[] srcBuf = verify ? new byte[65536] : null;
+                byte[] dstBuf = verify ? new byte[65536] : null;
                 foreach(var entry in zip.Entries)
                 {
                     CheckCancelled();
@@ -228,17 +272,16 @@ internal static class PythonSetup
                         throw new IOException("Package path escaped staging.");
                     if(verify)
                     {
-                        if(name.EndsWith("\\")) { DirectoryGuard(output); continue; }
+                        if(name.EndsWith("\\")) { DirectoryGuardCached(output, verifiedDirs); continue; }
                         if(!expected.Add(output)) throw new IOException("Duplicate package file.");
-                        DirectoryGuard(Path.GetDirectoryName(output));
+                        DirectoryGuardCached(Path.GetDirectoryName(output), verifiedDirs);
                         if((File.GetAttributes(output) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
                             throw new IOException("Runtime file must be ordinary.");
                         using(var source = entry.Open())
                         using(var target = new FileStream(output, FileMode.Open, FileAccess.Read, FileShare.Read))
-                        using(var sha = SHA256.Create())
                         {
                             SingleLink(target);
-                            if(target.Length != entry.Length || Convert.ToBase64String(sha.ComputeHash(source)) != Convert.ToBase64String(sha.ComputeHash(target)))
+                            if(target.Length != entry.Length || !StreamsEqual(source, target, srcBuf, dstBuf))
                                 throw new IOException("Runtime file changed: " + name);
                         }
                         continue;
@@ -251,7 +294,7 @@ internal static class PythonSetup
                 }
                 if(verify)
                 {
-                    VerifyInventory(destination, expected);
+                    VerifyInventory(destination, expected, verifiedDirs);
                     Console.WriteLine("Existing Python matches the verified official package.");
                     return;
                 }
@@ -270,15 +313,15 @@ internal static class PythonSetup
         Console.WriteLine("AI dependencies and model compatibility have NOT been verified.");
     }
 
-    static void VerifyInventory(string directory, HashSet<string> expected)
+    static void VerifyInventory(string directory, HashSet<string> expected, HashSet<string> verifiedDirs)
     {
         CheckCancelled();
-        DirectoryGuard(directory);
+        DirectoryGuardCached(directory, verifiedDirs);
         foreach(var child in Directory.GetFileSystemEntries(directory))
         {
             var attributes = File.GetAttributes(child);
             if((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Runtime contains a link.");
-            if((attributes & FileAttributes.Directory) != 0) VerifyInventory(child, expected);
+            if((attributes & FileAttributes.Directory) != 0) VerifyInventory(child, expected, verifiedDirs);
             else if(!expected.Contains(child)) throw new IOException("Unlisted runtime file: " + child);
         }
     }

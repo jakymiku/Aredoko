@@ -34,8 +34,12 @@ public sealed partial class MainPage
     {
         if(ShelfScopeBar is null)return;
         ShelfScopeBar.Visibility=selectedShelfIds is null?Visibility.Collapsed:Visibility.Visible;
-        ShelfScopeText.Text=selectedShelfIds is null?"":"📚 "+ShelfScopeName();
-        ToolTipService.SetToolTip(ShelfScopeText,selectedShelfIds is null?"":"📚 "+ShelfScopeName(summarize:false));
+        if(selectedShelfIds is null){ShelfScopeText.Text="";ToolTipService.SetToolTip(ShelfScopeText,"");return;}
+        var method=SearchMode is not null&&SearchMode.SelectedIndex>=0?SearchMethod.FromIndex(SearchMode.SelectedIndex):SearchMethod.FromIndex(0);
+        var isAiOrSimilar=similarityOrigin is not null&&!DirectContentSimilarity||(similarityOrigin is null&&method.UsesAIModel&&!method.IsDirectContent);
+        var shelfWarning=isAiOrSimilar?FolderScopeDescriber.DescribeShelfIntersection(shelfDescriptors,selectedShelfIds,aiScope):null;
+        ShelfScopeText.Text="📚 "+ShelfScopeName()+(shelfWarning is null?"":$"\n{shelfWarning}");
+        ToolTipService.SetToolTip(ShelfScopeText,"📚 "+ShelfScopeName(summarize:false)+(shelfWarning is null?"":$"\n{shelfWarning}"));
     }
     private void UpdateShelfEditorLabel()
     {

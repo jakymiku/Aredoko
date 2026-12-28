@@ -10,11 +10,11 @@ import subprocess
 import sys
 import time
 import urllib.request
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from release_runtime import verify_release, python_layout, media_layout, runtime_environment, MANAGED_PYTHON
+from release_runtime import verify_release, python_layout, media_layout, runtime_environment, MANAGED_PYTHON, launch_hashes
 from storage_lease import plain_path, storage_parent, storage_lease
 from packaged_frontend import prepare_frontend
 from startup_progress import StartupCancelled, StartupProgress
@@ -147,10 +147,13 @@ def preflight(root, *, imports=True, progress=None, managed_data=None):
         media_layout(root / 'runtime/media', progress=progress)
     if imports:
         if os.name != 'nt':raise RuntimeError('Windows runtime checks require Windows')
-        args = [str(python), '-I', '-X', 'utf8', '-B', str(root / 'tools/probe_release_runtime.py')]
-        if manifest.get('ai_runtime_bundled') is True:args.append('--ai')
         with control.phase('python_imports'):
-            result = _runtime_check(args, root=root, timeout=90, progress=control, capture=True)
+            # prepare_basic_runtime --verify runs the isolated probe and
+            # forwards its JSON. Managed releases never bundle the AI runtime.
+            if not managed:
+                args = [str(python), '-I', '-X', 'utf8', '-B', str(root / 'tools/probe_release_runtime.py')]
+                if manifest.get('ai_runtime_bundled') is True:args.append('--ai')
+                result = _runtime_check(args, root=root, timeout=90, progress=control, capture=True)
             if result.returncode or json.loads(result.stdout).get('pass') is not True:
                 detail = (result.stdout or result.stderr or '').strip()[-500:]
                 raise RuntimeError('Bundled Python imports failed; check the prepared runtime' + (f': {detail}' if detail else ''))
@@ -306,13 +309,17 @@ def _launch_once(root,data,settings,*,progress=None,startup_pipe=None,force_full
     backend += ['--runtime-preferences', str(preferences_path if preferences_path is not None else data/'launch-settings.json')]
     app = ['--ui-theme', values.get('ui_theme', 'system'),
            '--viewer-settings', values.get('viewer_settings', str(data / 'viewer-settings.json'))]
+    pins = ExitStack()
     try:
         from startup_validation import startup_preflight
+        pins.enter_context(launch_hashes(root))
+        managed_data = runtime_data if runtime_data is not None else data
+        paths = managed_python_paths(managed_data)
         manifest = startup_preflight(root, data / 'release-validation',
-            lambda: preflight(root, progress=progress, managed_data=runtime_data if runtime_data is not None else data),
-            progress=progress, force_full=force_full)
+            lambda: preflight(root, progress=progress, managed_data=managed_data),
+            progress=progress, force_full=force_full, managed_paths=paths)
         if manifest.get('managed_python') == MANAGED_PYTHON:
-            _, environment, _, _ = managed_python_paths(runtime_data if runtime_data is not None else data)
+            _, environment, _, _ = paths
             backend[0] = str(environment / 'Scripts/python.exe')
             ai_argument = backend.index('--ai-python') + 1
             if backend[ai_argument] == str(root / 'runtime/python/python.exe'):
@@ -330,8 +337,11 @@ def _launch_once(root,data,settings,*,progress=None,startup_pipe=None,force_full
             from restore_handoff import RestoreHandoff
             handoff=RestoreHandoff(logs,instance,Path(values['database']))
             backend += ['--restore-session-dir',str(logs)]
+        def start_frontend(arguments, log):
+            try:return frontend.start(arguments, log)
+            finally:pins.close()
         return run_session(backend, app, port=8769, instance=instance, logs=logs, cwd=root,
-                    env=runtime_environment(root / 'runtime/media'), app_factory=frontend.start,
+                    env=runtime_environment(root / 'runtime/media'), app_factory=start_frontend,
                     progress=progress if portable else None, require_ready=portable,
                     on_ready=startup_pipe.mark_ready if startup_pipe is not None else None, data=data, restore_handoff=handoff)
     except Exception as error:
@@ -344,6 +354,8 @@ def _launch_once(root,data,settings,*,progress=None,startup_pipe=None,force_full
         failure_type = (StartupCancelled if isinstance(error, StartupCancelled) else
                         AppSessionError if isinstance(error, AppSessionError) else RuntimeError)
         raise failure_type(str(error) + '\nLogs: ' + str(logs)) from error
+    finally:
+        pins.close()
 
 
 def main():

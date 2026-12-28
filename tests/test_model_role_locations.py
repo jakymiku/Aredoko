@@ -54,6 +54,7 @@ class ModelRoleLocationsTests(unittest.TestCase):
             option='--'+field.replace('_','-');self.assertEqual(observed[0][observed[0].index(option)+1],self.values[field])
     def test_dispatcher_routes_embedding_tagger_and_intent_independently(self):
         args=SimpleNamespace(db=self.base/'generated.sqlite',ai_python=self.base/'missing-python',models_root=self.common,runtime_preferences=None,restore_session_dir=None,instance_id=None,ai_settings=self.base/'ai-settings.json',ai_profile=None,ai_profiles_dir=None,ai_ranking='mean-rrf',laya_intent=False,intent_questions='v2-hybrid',intent_no_order_check=False,tagger_profile=None,port=0,exit_on_stdin_close=False,**{f:Path(self.values[f]) for f in MODEL_ROOT_FIELDS.values()})
+        args.logs_dir = args.session_logs_dir = None
         observed={};original=server.create_intent
         def intent(*a,**kw):observed['intent']=kw['models_root'];return original(*a,**kw)
         def ai(*a,**kw):observed['embedding']=kw['models_root'];return DisabledAI()

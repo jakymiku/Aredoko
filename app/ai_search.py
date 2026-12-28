@@ -5,6 +5,7 @@ from contextlib import contextmanager, nullcontext, closing
 from datetime import datetime, timezone
 import hashlib
 import io
+from itertools import islice
 import json
 import math
 import operator
@@ -41,6 +42,7 @@ from audio_acoustics import AudioAcousticVectors, SCHEMA as AUDIO_ACOUSTIC_SCHEM
 
 MAX_ITEMS=1_000_000
 ROW_BATCH_SIZE=256
+VECTOR_BATCH_SIZE=2048
 _SINGLE_ROOT_KEYSET_THRESHOLD=5000
 PROGRESS_INTERVAL=16
 # Input preprocessing is independent of the embedding model/vector space. Old
@@ -112,6 +114,7 @@ class VectorStore:
         self.profile=profile
         self.dimension=profile.dimension
         self.writer_fence=writer_fence
+        self._scoring=threading.local()
         if self.path.exists() and self.path.stat().st_size > 0:
             with closing(sqlite3.connect(self.path, timeout=5)) as check_db:
                 ver = check_db.execute('PRAGMA user_version').fetchone()[0]
@@ -156,7 +159,20 @@ class VectorStore:
         if state.get('state') in ('running','cancelling'):
             self.save_state({**state,'state':'interrupted','error':'索引作成が中断されました。再実行で保存済み分から続けられます。'})
     @contextmanager
+    def scoring_reads(self):
+        # Page/audio rankers use connect() too. Share only on the query thread,
+        # leaving the data_version monitor and concurrent writers independent.
+        with self.connect() as db:
+            self._scoring.db=db
+            try:yield db
+            finally:del self._scoring.db
+
+    @contextmanager
     def connect(self):
+        shared=getattr(self._scoring,'db',None)
+        if shared is not None:
+            with shared:yield shared
+            return
         db=sqlite3.connect(self.path,timeout=30)
         fenced=ConnectionWriteFence(self.writer_fence) if self.writer_fence is not None else None
         if fenced is not None:db.set_authorizer(fenced.authorize)
@@ -330,16 +346,13 @@ class VectorStore:
         scores,video_hits,page_hits,audio_hits=self.scores_with_content(rows,query,source,page_scores,audio_scores=audio_scores)
         # Keep the whole-pool oracle available; streaming callers fuse only once.
         return fuse_modalities(scores,ranking),video_hits,page_hits
-    def scores_with_content(self,rows,query,source="all",page_scores=None,*,query_frames=None,origin_hits=None,audio_scores=None,revisions=None,page_origin_hits=None):
-        """Raw modality scores with exactly the existing normalization/dot order."""
+    def _vector_scores(self,db,eligible,video_ids,query,source,query_frames,origin_hits,check=None):
         if query_frames is not None and len(query_frames)>0:
             active_frames=[(ms,normalized(v,self.dimension)) for ms,v in query_frames]
             is_multi=True
         else:
             active_frames=[(0,normalized(query,self.dimension))]
             is_multi=False
-        eligible=revisions if revisions is not None else {row['id']:revision(row) for row in rows}
-        video_ids={row['id'] for row in rows if row.get('kind')=='video'}
         scores={}
         video_hits={}
         # Read only candidate IDs; unrelated persisted vectors need not be scanned.
@@ -350,103 +363,134 @@ class VectorStore:
         single_meta=[];single_chunks=[]
         multi_meta=[];multi_chunks=[]
         vf_meta=[];vf_chunks=[]
-        with self.connect() as db:
-            for offset in range(0,len(ids),ROW_BATCH_SIZE):
-                batch=ids[offset:offset+ROW_BATCH_SIZE]
-                marks=','.join('?' for _ in batch)
-                if source!='all':
-                    sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+') AND modality=?'
-                    qparams=batch+[source]
-                else:
-                    sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+')'
-                    qparams=batch
-                for item_id,rev,mode,data in db.execute(sql,qparams):
-                    if mode not in self.profile.modalities or eligible.get(item_id)!=rev: continue
-                    if use_native:
-                        if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
-                        raw=bytes(data)
-                        if is_multi and mode=='cover':
-                            multi_meta.append((item_id,mode));multi_chunks.append(raw)
-                        else:
-                            single_meta.append((item_id,mode));single_chunks.append(raw)
-                        continue
-                    try:
-                        vec=array('f');vec.frombytes(data)
-                    except (ValueError,TypeError):continue
-                    if len(vec)!=dim: continue
-                    sq=sum(map(operator.mul,vec,vec))
-                    if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
+        def flush(meta,chunks):
+            if not meta:return
+            if check is not None:check()
+            frames=active_frames[:1] if meta is single_meta else active_frames
+            values,best,valid=native_accel.score_f32_batch(
+                [v for _,v in frames],b''.join(chunks),len(meta),dim,normalize_vec=False)
+            for idx,(item_id,key) in enumerate(meta):
+                if not valid[idx]:continue
+                score=values[idx]
+                if meta is vf_meta:
+                    prev=scores.get(item_id,{}).get('cover')
+                    if prev is not None and (score<prev or score==prev and item_id in video_hits):continue
+                    video_hits[item_id]=key
+                    key='cover'
+                elif key=='cover' and item_id in video_hits:
+                    # Frames may have filled their buffer before this cover.
+                    if score<=scores[item_id]['cover']:continue
+                    del video_hits[item_id]
+                scores.setdefault(item_id,{})[key]=score
+                if origin_hits is not None and key=='cover':origin_hits[item_id]=frames[best[idx]][0]
+            meta.clear();chunks.clear()
+
+        for offset in range(0,len(ids),ROW_BATCH_SIZE):
+            if check is not None:check()
+            batch=ids[offset:offset+ROW_BATCH_SIZE]
+            marks=','.join('?' for _ in batch)
+            if source!='all':
+                sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+') AND modality=?'
+                qparams=batch+[source]
+            else:
+                sql='SELECT item_id,revision,modality,vector FROM ai_vectors WHERE item_id IN ('+marks+')'
+                qparams=batch
+            for item_id,rev,mode,data in db.execute(sql,qparams):
+                if mode not in self.profile.modalities or eligible.get(item_id)!=rev: continue
+                if use_native:
+                    if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
+                    raw=bytes(data)
                     if is_multi and mode=='cover':
-                        best_score=None;best_orig_ms=0
-                        for orig_ms,orig_vec in active_frames:
-                            s=sum(map(operator.mul,orig_vec,vec))
-                            if best_score is None or s>best_score:
-                                best_score=s;best_orig_ms=orig_ms
-                        scores.setdefault(item_id,{})[mode]=best_score
-                        if origin_hits is not None:origin_hits[item_id]=best_orig_ms
+                        multi_meta.append((item_id,mode));multi_chunks.append(raw)
+                        if len(multi_meta)==VECTOR_BATCH_SIZE:flush(multi_meta,multi_chunks)
                     else:
-                        score=sum(map(operator.mul,active_frames[0][1],vec))
-                        scores.setdefault(item_id,{})[mode]=score
-                        if origin_hits is not None and mode=='cover':origin_hits[item_id]=active_frames[0][0]
-                if video_ids and source in ('all','cover') and 'cover' in self.profile.modalities:
-                    vbatch=[iid for iid in batch if iid in video_ids]
-                    if vbatch:
-                        vsql='SELECT item_id,revision,at_ms,vector FROM ai_video_frames WHERE item_id IN ('+','.join('?' for _ in vbatch)+') ORDER BY item_id,at_ms'
-                        for item_id,rev,at_ms,data in db.execute(vsql,vbatch):
-                            if eligible.get(item_id)!=rev:continue
-                            if not (isinstance(at_ms,int) and 0<=at_ms<=86_400_000):continue
-                            if use_native:
-                                if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
-                                vf_meta.append((item_id,at_ms));vf_chunks.append(bytes(data))
-                                continue
-                            try:
-                                vec=array('f');vec.frombytes(data)
-                            except (ValueError,TypeError):continue
-                            if len(vec)!=dim: continue
-                            sq=sum(map(operator.mul,vec,vec))
-                            if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
-                            if is_multi:
-                                for orig_ms,orig_vec in active_frames:
-                                    score=sum(map(operator.mul,orig_vec,vec))
-                                    prev=scores.get(item_id,{}).get('cover')
-                                    if prev is None or score>prev or (score==prev and item_id not in video_hits):
-                                        scores.setdefault(item_id,{})['cover']=score
-                                        video_hits[item_id]=at_ms
-                                        if origin_hits is not None:origin_hits[item_id]=orig_ms
-                            else:
-                                score=sum(map(operator.mul,active_frames[0][1],vec))
+                        single_meta.append((item_id,mode));single_chunks.append(raw)
+                        if len(single_meta)==VECTOR_BATCH_SIZE:flush(single_meta,single_chunks)
+                    continue
+                try:
+                    vec=array('f');vec.frombytes(data)
+                except (ValueError,TypeError):continue
+                if len(vec)!=dim: continue
+                sq=sum(map(operator.mul,vec,vec))
+                if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
+                if is_multi and mode=='cover':
+                    best_score=None;best_orig_ms=0
+                    for orig_ms,orig_vec in active_frames:
+                        s=sum(map(operator.mul,orig_vec,vec))
+                        if best_score is None or s>best_score:
+                            best_score=s;best_orig_ms=orig_ms
+                    scores.setdefault(item_id,{})[mode]=best_score
+                    if origin_hits is not None:origin_hits[item_id]=best_orig_ms
+                else:
+                    score=sum(map(operator.mul,active_frames[0][1],vec))
+                    scores.setdefault(item_id,{})[mode]=score
+                    if origin_hits is not None and mode=='cover':origin_hits[item_id]=active_frames[0][0]
+            if video_ids and source in ('all','cover') and 'cover' in self.profile.modalities:
+                vbatch=[iid for iid in batch if iid in video_ids]
+                if vbatch:
+                    vsql='SELECT item_id,revision,at_ms,vector FROM ai_video_frames WHERE item_id IN ('+','.join('?' for _ in vbatch)+') ORDER BY item_id,at_ms'
+                    for item_id,rev,at_ms,data in db.execute(vsql,vbatch):
+                        if eligible.get(item_id)!=rev:continue
+                        if not (isinstance(at_ms,int) and 0<=at_ms<=86_400_000):continue
+                        if use_native:
+                            if not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=expect_bytes:continue
+                            vf_meta.append((item_id,at_ms));vf_chunks.append(bytes(data))
+                            if len(vf_meta)==VECTOR_BATCH_SIZE:flush(vf_meta,vf_chunks)
+                            continue
+                        try:
+                            vec=array('f');vec.frombytes(data)
+                        except (ValueError,TypeError):continue
+                        if len(vec)!=dim: continue
+                        sq=sum(map(operator.mul,vec,vec))
+                        if not math.isfinite(sq) or abs(sq-1)>1e-4: continue
+                        if is_multi:
+                            for orig_ms,orig_vec in active_frames:
+                                score=sum(map(operator.mul,orig_vec,vec))
                                 prev=scores.get(item_id,{}).get('cover')
                                 if prev is None or score>prev or (score==prev and item_id not in video_hits):
                                     scores.setdefault(item_id,{})['cover']=score
                                     video_hits[item_id]=at_ms
-                                    if origin_hits is not None:origin_hits[item_id]=active_frames[0][0]
-        if use_native:
-            query_vecs=[v for _,v in active_frames] if is_multi else [active_frames[0][1]]
-            if single_meta:
-                ns,_,nv=native_accel.score_f32_batch([active_frames[0][1]],b''.join(single_chunks),len(single_meta),dim,normalize_vec=False)
-                for idx,(item_id,mode) in enumerate(single_meta):
-                    if nv[idx]:
-                        scores.setdefault(item_id,{})[mode]=ns[idx]
-                        if origin_hits is not None and mode=='cover':origin_hits[item_id]=active_frames[0][0]
-            if multi_meta:
-                ms_scores,mbq,mv=native_accel.score_f32_batch(query_vecs,b''.join(multi_chunks),len(multi_meta),dim,normalize_vec=False)
-                for idx,(item_id,mode) in enumerate(multi_meta):
-                    if mv[idx]:
-                        scores.setdefault(item_id,{})[mode]=ms_scores[idx]
-                        if origin_hits is not None:origin_hits[item_id]=active_frames[mbq[idx]][0]
-            if vf_meta:
-                vs,vbq,vv=native_accel.score_f32_batch(query_vecs,b''.join(vf_chunks),len(vf_meta),dim,normalize_vec=False)
-                for idx,(item_id,at_ms) in enumerate(vf_meta):
-                    if not vv[idx]:continue
-                    score=vs[idx]
-                    prev=scores.get(item_id,{}).get('cover')
-                    if prev is None or score>prev or (score==prev and item_id not in video_hits):
-                        scores.setdefault(item_id,{})['cover']=score
-                        video_hits[item_id]=at_ms
-                        if origin_hits is not None:origin_hits[item_id]=active_frames[vbq[idx]][0]
+                                    if origin_hits is not None:origin_hits[item_id]=orig_ms
+                        else:
+                            score=sum(map(operator.mul,active_frames[0][1],vec))
+                            prev=scores.get(item_id,{}).get('cover')
+                            if prev is None or score>prev or (score==prev and item_id not in video_hits):
+                                scores.setdefault(item_id,{})['cover']=score
+                                video_hits[item_id]=at_ms
+                                if origin_hits is not None:origin_hits[item_id]=active_frames[0][0]
+        flush(single_meta,single_chunks)
+        flush(multi_meta,multi_chunks)
+        flush(vf_meta,vf_chunks)
         for vid in video_ids:
             if vid in scores and 'cover' in scores[vid] and vid not in video_hits:
                 video_hits[vid]=0
+        return scores,video_hits
+
+    def scoring_batches(self,batches,query,source,check,*,query_frames=None):
+        # Group bounded SQL pages for the native call, then hand the original
+        # 256-row pages back to evidence merging and the ranking spool.
+        count=VECTOR_BATCH_SIZE//ROW_BATCH_SIZE if native_accel.available() else 1
+        db=self._scoring.db
+        while group:=list(islice(batches,count)):
+            if callable(query):query=query()
+            revisions={row['id']:revision(row) for rows in group for row in rows}
+            videos={row['id'] for rows in group for row in rows if row['kind']=='video'}
+            origins={} if query_frames else None
+            scores,hits=self._vector_scores(db,revisions,videos,query,source,query_frames,origins,check)
+            for rows in group:
+                check()
+                eligible={row['id']:revisions[row['id']] for row in rows}
+                page=({i:scores[i] for i in eligible if i in scores},{i:hits[i] for i in eligible if i in hits})
+                yield rows,eligible,query,page,origins
+
+    def scores_with_content(self,rows,query,source="all",page_scores=None,*,query_frames=None,origin_hits=None,audio_scores=None,revisions=None,page_origin_hits=None,vector_scores=None):
+        """Raw modality scores with exactly the existing normalization/dot order."""
+        eligible=revisions if revisions is not None else {row['id']:revision(row) for row in rows}
+        if vector_scores is None:
+            videos={row['id'] for row in rows if row.get('kind')=='video'}
+            with self.connect() as db:
+                vector_scores=self._vector_scores(db,eligible,videos,query,source,query_frames,origin_hits)
+        scores,video_hits=vector_scores
         page_hits={}
         if source in ('all','cover') and 'cover' in self.profile.modalities:
             for item_id,(score,evidence) in (page_scores or {}).items():
@@ -704,26 +748,26 @@ class AISearch:
         """Optimistic change detection, not an atomic snapshot of several DBs.
 
         Keep the same monitor connections: data_version is connection-relative.
-        Ordinary annotation writes do not increment catalog._state_epoch.
+        The reader monitor also checks annotation and catalog generations.
         """
-        with self.catalog.connect() as catalog_db,self.store.connect() as vector_db:
+        with self.catalog.search_monitor() as catalog_version,self.store.connect() as vector_db:
+            in_catalog=self.store.path==self.catalog.path
             def versions():
-                return (catalog_db.execute('PRAGMA data_version').fetchone()[0],
-                        vector_db.execute('PRAGMA data_version').fetchone()[0])
+                return catalog_version(),None if in_catalog else vector_db.execute('PRAGMA data_version').fetchone()[0]
             with self.catalog._guard:
-                version=versions();epoch=self.catalog._state_epoch;profile=self.profile.key
+                version=versions();profile=self.profile.key
             def interrupted():return self._closed or cancelled is not None and cancelled()
             def check():
                 if cancelled is not None and cancelled():raise SearchCancelled('Search cancelled')
                 if self._closed:raise AIUnavailable('AI is closing')
-                self._scope(scope)
                 if self.catalog.scan_state()['state'] in ('running','cancelling'):
                     raise AIBusy('フォルダのスキャン完了後に検索してください。')
-                if epoch!=self.catalog._state_epoch or profile!=self.profile.key or version!=versions():
+                if profile!=self.profile.key or version!=versions():
                     raise AIBusy('検索対象または索引が更新されました。もう一度検索してください。')
+                self._scope(scope)
             check()
             try:
-                with ScoreSpool(cancelled=interrupted) as spool:
+                with self.store.scoring_reads(), ScoreSpool(cancelled=interrupted) as spool:
                     yield spool,check
             except SearchCancelled as error:
                 if self._closed:raise AIUnavailable('AI is closing') from error
@@ -1527,15 +1571,14 @@ class AISearch:
         if not self.inference.acquire(blocking=False): raise AIBusy('AI索引を作成中です。完了後に検索してください。')
         try:
             with self._search_workspace(scope,cancelled) as (spool,check):
-                query_vector=None;candidate_total=indexed_total=0
+                candidate_total=indexed_total=0
                 words=list(dict.fromkeys(normalize(query).split()))
                 allowed=('image','book','archive','video') if source=='cover' else None
                 include_pages=scope is None or scope.get('book_pages')!='cover_only'
-                for rows in self._search_batches(kind,view,scope,check,allowed):
+                batches=self._search_batches(kind,view,scope,check,allowed)
+                def encode_query():return normalized(self.encoder.encode('query',query),self.profile.dimension)
+                for rows,revisions,query_vector,vectors,_ in self.store.scoring_batches(batches,encode_query,source,check):
                     candidate_total+=len(rows)
-                    if query_vector is None:
-                        query_vector=normalized(self.encoder.encode('query',query),self.profile.dimension)
-                    check()
                     page_scores=self.pages.rank(rows,query_vector,check=check) if (source in ('all','cover') and include_pages) else {}
                     speech_scores=self.audio_speech.rank(rows,query_vector,check=check) if source in ('all','text') else {}
                     acoustic_scores=self.audio_acoustics.rank(rows,query,query_vector,check=check) if source in ('all','text') else {}
@@ -1543,8 +1586,7 @@ class AISearch:
                     for aid,(ascore,aevid) in acoustic_scores.items():
                         if aid not in audio_scores or ascore>audio_scores[aid][0]:
                             audio_scores[aid]=(ascore,aevid)
-                    revisions={row['id']:revision(row) for row in rows}
-                    scores,video_hits,page_hits,audio_hits=self.store.scores_with_content(rows,query_vector,source,page_scores,audio_scores=audio_scores,revisions=revisions)
+                    scores,video_hits,page_hits,audio_hits=self.store.scores_with_content(rows,query_vector,source,page_scores,audio_scores=audio_scores,revisions=revisions,vector_scores=vectors)
                     for row in rows:
                         item=row['id']
                         if item not in scores:continue
@@ -1760,9 +1802,9 @@ class AISearch:
                     track_origin_hits=False
                 include_pages=scope is None or scope.get('book_pages')!='cover_only'
                 candidate_total=indexed_total=0
-                for rows in self._search_batches(kind,view,scope,check,('image','book','archive','video'),item_id):
+                batches=self._search_batches(kind,view,scope,check,('image','book','archive','video'),item_id)
+                for rows,revisions,_,vectors,origin_hits in self.store.scoring_batches(batches,query,'cover',check,query_frames=origin_frames):
                     candidate_total+=len(rows)
-                    origin_hits={} if track_origin_hits else None
                     page_origin_hits={} if track_origin_hits else None
                     if include_pages:
                         if origin_frames and len(origin_frames)>1:
@@ -1780,8 +1822,7 @@ class AISearch:
                                 for pid in page_scores:page_origin_hits[pid]=first_ms
                     else:
                         page_scores={}
-                    revisions={row['id']:revision(row) for row in rows}
-                    scores,video_hits,page_hits,_=self.store.scores_with_content(rows,query,'cover',page_scores=page_scores,query_frames=origin_frames,origin_hits=origin_hits,revisions=revisions,page_origin_hits=page_origin_hits)
+                    scores,video_hits,page_hits,_=self.store.scores_with_content(rows,query,'cover',page_scores=page_scores,query_frames=origin_frames,origin_hits=origin_hits,revisions=revisions,page_origin_hits=page_origin_hits,vector_scores=vectors)
                     for row in rows:
                         rid=row['id']
                         if rid in scores:

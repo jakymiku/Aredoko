@@ -236,4 +236,33 @@ public static class FolderScopeDescriber
         }
         return (label, notes.Count > 0 ? string.Join(" ", notes) : null);
     }
+
+    public static string? DescribeShelfIntersection(
+        IReadOnlyList<ShelfDescriptor> allShelves,
+        IReadOnlyList<long>? selectedShelfIds,
+        JsonObject? aiScope)
+    {
+        if (selectedShelfIds is null || selectedShelfIds.Count == 0 || aiScope is null) return null;
+        HashSet<long>? allowedIds = null;
+        if (aiScope["shelf_ids"] is JsonArray shelfIdArray)
+        {
+            allowedIds = [];
+            foreach (var node in shelfIdArray)
+                if (node is JsonValue val && val.TryGetValue<long>(out var sid)) allowedIds.Add(sid);
+        }
+        else if (aiScope["shelf"] is JsonValue shelfVal && shelfVal.TryGetValue<string>(out var shelfName))
+        {
+            if (shelfName == "")
+                return AppText.L("AI索引の対象設定は「未整理のみ」のため、棚で絞り込むとAI検索は0件になります。", "AI scope is set to unshelved items only; filtering by shelves yields 0 AI results.");
+            var match = allShelves.FirstOrDefault(s => string.Equals(s.Name, shelfName, StringComparison.Ordinal));
+            allowedIds = match is not null ? [match.Id] : [];
+        }
+        if (allowedIds is null) return null;
+        var overlap = selectedShelfIds.Count(allowedIds.Contains);
+        if (overlap == 0)
+            return AppText.L("AI索引の対象棚と現在の棚フィルタに共通する棚がないため、AI検索は0件になります。", "No overlap between AI scope shelves and the active shelf filter; AI search will return 0 results.");
+        if (overlap < selectedShelfIds.Count)
+            return AppText.L($"AI索引の対象棚との共通範囲は {overlap}/{selectedShelfIds.Count} 棚です。", $"{overlap} of {selectedShelfIds.Count} filtered shelves are included in AI scope.");
+        return null;
+    }
 }
