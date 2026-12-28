@@ -10,10 +10,11 @@ internal sealed class ThumbnailService(LibraryApi api)
     private const long MaxMemoryBytes = 768L * 1024 * 1024;
     private const int MaxPngEntries = 6000;
     private const long MaxPngBytes = 384L * 1024 * 1024;
-    private sealed class InflightFetch(CancellationTokenSource cts, Task<byte[]?> task)
+    private sealed class InflightFetch(CancellationTokenSource cts, Task<byte[]?> task, bool isPrefetch = false)
     {
         public CancellationTokenSource Cts { get; } = cts;
         public Task<byte[]?> Task { get; } = task;
+        public bool IsPrefetch { get; } = isPrefetch;
         public int Waiters = 1;
         public bool Completed;
         public bool Retired;
@@ -228,6 +229,62 @@ internal sealed class ThumbnailService(LibraryApi api)
         finally { workers.Release(); }
     }
 
+    private async Task<byte[]?> FetchPrefetchBytesAsync(int itemId, int edge, CancellationToken genToken)
+    {
+        await prefetchWorkers.WaitAsync(genToken).ConfigureAwait(false);
+        try
+        {
+            genToken.ThrowIfCancellationRequested();
+            return await api.ThumbnailAsync(itemId, edge, genToken, nearby: true).ConfigureAwait(false);
+        }
+        finally { prefetchWorkers.Release(); }
+    }
+
+    private InflightFetch RegisterInflightUnlocked((long Generation, int ItemId, int Edge) key, bool isPrefetch)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(generationCts.Token);
+        var task = isPrefetch
+            ? FetchPrefetchBytesAsync(key.ItemId, key.Edge, cts.Token)
+            : FetchBytesAsync(key.ItemId, key.Edge, cts.Token);
+        var created = new InflightFetch(cts, task, isPrefetch);
+        inflight[key] = created;
+        _ = created.Task.ContinueWith(t =>
+        {
+            if (t.IsFaulted) _ = t.Exception;
+            bool releaseRetired = false;
+            lock (cacheLock)
+            {
+                created.Completed = true;
+                if (inflight.TryGetValue(key, out var current) && ReferenceEquals(current, created))
+                    inflight.Remove(key);
+                if (!created.Retired) { created.Retired = true; releaseRetired = true; }
+            }
+            created.ReleaseCts();
+            if (releaseRetired) created.ReleaseCts();
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return created;
+    }
+
+    private void ReleaseInflightWaiter((long Generation, int ItemId, int Edge) key, InflightFetch sharedFetch)
+    {
+        var cancelNow = false;
+        var disposeNow = false;
+        lock (cacheLock)
+        {
+            sharedFetch.Waiters--;
+            if (sharedFetch.Waiters == 0 && !sharedFetch.Retired)
+            {
+                sharedFetch.Retired = true;
+                if (inflight.TryGetValue(key, out var current) && ReferenceEquals(current, sharedFetch))
+                    inflight.Remove(key);
+                cancelNow = !sharedFetch.Completed;
+                disposeNow = true;
+            }
+        }
+        if (cancelNow) sharedFetch.Cts.Cancel();
+        if (disposeNow) sharedFetch.ReleaseCts();
+    }
+
     public async Task<BitmapImage?> GetAsync(MediaRow row, CancellationToken cancellation, int edge = PreviewPolicy.Edge)
     {
         if (row.Availability != "present" || (row.Kind != "image" && row.Kind != "book" && row.Kind != "archive" && row.Kind != "video")) return null;
@@ -252,31 +309,14 @@ internal sealed class ThumbnailService(LibraryApi api)
             }
             else
             {
-                var cts = CancellationTokenSource.CreateLinkedTokenSource(generationCts.Token);
-                var created = new InflightFetch(cts, FetchBytesAsync(row.Id, edge, cts.Token));
-                inflight[key] = created;
-                sharedFetch = created;
-                _ = created.Task.ContinueWith(t =>
-                {
-                    if (t.IsFaulted) _ = t.Exception;
-                    bool releaseRetired = false;
-                    lock (cacheLock)
-                    {
-                        created.Completed = true;
-                        if (inflight.TryGetValue(key, out var current) && ReferenceEquals(current, created))
-                            inflight.Remove(key);
-                        if (!created.Retired) { created.Retired = true; releaseRetired = true; }
-                    }
-                    created.ReleaseCts();
-                    if (releaseRetired) created.ReleaseCts();
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                sharedFetch = RegisterInflightUnlocked(key, isPrefetch: false);
             }
         }
         try
         {
             // All supported media thumbnails (including videos) flow through the
             // guarded persistent thumbnail endpoint with live source validation.
-            byte[]? png;
+            byte[]? png = null;
             if (cachedPng is not null)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -284,29 +324,58 @@ internal sealed class ThumbnailService(LibraryApi api)
             }
             else
             {
+                var retryVisible = false;
                 try
                 {
                     cancellation.ThrowIfCancellationRequested();
                     png = await sharedFetch!.Task.WaitAsync(cancellation);
+                    if (png is null && sharedFetch.IsPrefetch) retryVisible = true;
+                }
+                catch (Exception ex) when (sharedFetch!.IsPrefetch && !cancellation.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException)
+                {
+                    // A nearby-priority prefetch may be shed (503) under load; fall back once to visible priority.
+                    retryVisible = true;
                 }
                 finally
                 {
-                    var cancelNow = false;
-                    var disposeNow = false;
+                    ReleaseInflightWaiter(key, sharedFetch!);
+                }
+                if (retryVisible)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    InflightFetch visibleFetch;
                     lock (cacheLock)
                     {
-                        sharedFetch!.Waiters--;
-                        if (sharedFetch.Waiters == 0 && !sharedFetch.Retired)
+                        if (key.Generation != generation) return null;
+                        if (pngMap.TryGetValue(key, out var racedPng))
                         {
-                            sharedFetch.Retired = true;
-                            if (inflight.TryGetValue(key, out var current) && ReferenceEquals(current, sharedFetch))
-                                inflight.Remove(key);
-                            cancelNow = !sharedFetch.Completed;
-                            disposeNow = true;
+                            pngOrder.Remove(racedPng);
+                            pngOrder.AddFirst(racedPng);
+                            png = racedPng.Value.Data;
+                            visibleFetch = null!;
+                        }
+                        else if (inflight.TryGetValue(key, out var existing) && !existing.IsPrefetch && !existing.Cts.IsCancellationRequested)
+                        {
+                            existing.Waiters++;
+                            visibleFetch = existing;
+                        }
+                        else
+                        {
+                            visibleFetch = RegisterInflightUnlocked(key, isPrefetch: false);
                         }
                     }
-                    if (cancelNow) sharedFetch!.Cts.Cancel();
-                    if (disposeNow) sharedFetch!.ReleaseCts();
+                    if (png is null)
+                    {
+                        try
+                        {
+                            cancellation.ThrowIfCancellationRequested();
+                            png = await visibleFetch.Task.WaitAsync(cancellation);
+                        }
+                        finally
+                        {
+                            ReleaseInflightWaiter(key, visibleFetch);
+                        }
+                    }
                 }
             }
             if (png is null) return null;
@@ -368,15 +437,17 @@ internal sealed class ThumbnailService(LibraryApi api)
     private async Task PrefetchOneAsync(MediaRow row, int edge, long expectedGen, CancellationToken token)
     {
         if (token.IsCancellationRequested || HasPng(expectedGen, row.Id, edge)) return;
-        await prefetchWorkers.WaitAsync(token).ConfigureAwait(false);
+        var key = (expectedGen, row.Id, edge);
+        InflightFetch? sharedFetch;
+        lock (cacheLock)
+        {
+            if (expectedGen != generation || cacheMap.ContainsKey(key) || pngMap.ContainsKey(key) || inflight.ContainsKey(key)) return;
+            sharedFetch = RegisterInflightUnlocked(key, isPrefetch: true);
+        }
         try
         {
-            if (token.IsCancellationRequested || HasPng(expectedGen, row.Id, edge)) return;
-            lock (cacheLock)
-            {
-                if (expectedGen != generation || inflight.ContainsKey((expectedGen, row.Id, edge))) return;
-            }
-            var png = await api.ThumbnailAsync(row.Id, edge, token, nearby: true).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            var png = await sharedFetch.Task.WaitAsync(token).ConfigureAwait(false);
             if (png is null || token.IsCancellationRequested) return;
             PutPng(expectedGen, row.Id, edge, png);
         }
@@ -387,7 +458,7 @@ internal sealed class ThumbnailService(LibraryApi api)
         }
         finally
         {
-            prefetchWorkers.Release();
+            ReleaseInflightWaiter(key, sharedFetch);
         }
     }
 }

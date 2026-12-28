@@ -186,7 +186,11 @@ public static class Protocol
     public static SearchResponse ParseSearch(string text)
     {
         using var doc = JsonDocument.Parse(text);
-        var root = doc.RootElement;
+        return ParseSearch(doc.RootElement);
+    }
+
+    public static SearchResponse ParseSearch(JsonElement root)
+    {
         var result = new SearchResponse { Total = root.GetProperty("total").GetInt32(), CoverageLimit = root.TryGetProperty("coverage_limit",out var coverage) && coverage.ValueKind == JsonValueKind.Number ? coverage.GetInt32() : null };
         if(root.TryGetProperty("search_complete",out var complete))
         {

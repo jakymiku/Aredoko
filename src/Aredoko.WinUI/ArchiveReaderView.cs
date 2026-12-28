@@ -114,7 +114,7 @@ internal sealed class ArchiveReaderView : Grid, IDisposable, IViewerWindowTitle
         viewport.Style=(Style)Application.Current.Resources["ImageViewerCanvasStyle"];
         ViewerChromeController.StyleFloatingPill(toolbar);
         pages.Children.Add(image);pages.Children.Add(second);canvas.Children.Add(pages);viewport.Content=canvas;Children.Add(viewport);
-        viewport.SizeChanged+=(_,_)=>FitImages();viewport.ViewChanged+=(_,_)=>UpdateActions();
+        viewport.SizeChanged+=(_,_)=>{FitImages();UpdateActions();};viewport.ViewChanged+=(_,_)=>UpdateActions();
         count.Style=zoom.Style=status.Style=progressStatus.Style=(Style)Application.Current.Resources["CaptionTextBlockStyle"];
         ViewerChromeController.FixNumericSlot(zoom, 44);
         ViewerChromeController.FixNumericSlot(count, ViewerChromeController.CountSlotWidth(99, spread: true));

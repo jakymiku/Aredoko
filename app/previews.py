@@ -128,12 +128,8 @@ def _safe_path(root, relative, root_cache=None, return_info=False):
     result_path = win_long_path(source)
     return (result_path, info) if return_info else result_path
 
-def _zip_directory_limit(file):
-    """Inspect the end record before ZipFile allocates the central directory.
-
-    ZIP64/multi-disk archives are intentionally unsupported in this first slice.
-    Returns True if at least one supported non-__MACOSX image entry exists.
-    """
+def _zip_directory(file):
+    """Read only the bounded directory, including validation of its location."""
     file.seek(0, os.SEEK_END)
     size = file.tell()
     file.seek(max(0, size - 65557))
@@ -159,10 +155,20 @@ def _zip_directory_limit(file):
     directory_start = end_offset - cd_size
     if directory_start < 0 or offset > directory_start:
         raise PreviewUnavailable('Invalid archive directory')
-    file.seek(directory_start)
-    cd = file.read(cd_size)
-    if len(cd) != cd_size:
-        raise PreviewUnavailable('Invalid archive directory')
+    if cd_size <= pos:
+        cd = tail[pos - cd_size:pos]
+    else:
+        file.seek(directory_start)
+        cd = file.read(cd_size)
+        if len(cd) != cd_size:
+            raise PreviewUnavailable('Invalid archive directory')
+    return cd, count, tail[pos:pos + 22]
+
+
+def _zip_directory_limit(file, directory=None):
+    """Check every header before ZipFile allocates, and detect supported images."""
+    cd, count, _ = _zip_directory(file) if directory is None else directory
+    cd_size = len(cd)
     consumed = actual_count = 0
     has_supported_image = False
     while consumed < cd_size:
@@ -237,6 +243,14 @@ class PreviewReader:
             raise ValueError('Invalid reader revision')
         return self._read(item_id, operation='page', page=page, revision=revision, original=True,
                           conditional=True, if_none_match=if_none_match)
+
+    def thumbnail_revision(self, item_id):
+        """Lookup key only. A guarded cover read must still authorize delivery."""
+        return self._read(item_id, operation='thumbnail_revision')
+
+    def thumbnail_page(self, item_id, revision, tag=None):
+        return self._read(item_id, operation='page', revision=revision, original=True,
+                          conditional=True, if_none_match=tag, thumbnail=True)
 
     def read_cover(self, item_id, *, row=None, row_loaded=False, root_cache=None):
         """Bounded cover/representative-frame bytes for AI visual indexing."""
@@ -619,7 +633,7 @@ class PreviewReader:
             # A vanished/replaced page or folder is a rescan case, never a crash.
             raise (ReaderChanged if operation != 'preview' else PreviewUnavailable)('Folder book changed') from error
 
-    def _read(self, item_id, operation='preview', page=0, revision=None, start=None, end=None, row=None, row_loaded=False, root_cache=None, original=False, conditional=False, if_none_match=None, pcm=None, cancel=None, clip=None, edge=256):
+    def _read(self, item_id, operation='preview', page=0, revision=None, start=None, end=None, row=None, row_loaded=False, root_cache=None, original=False, conditional=False, if_none_match=None, pcm=None, cancel=None, clip=None, edge=256, thumbnail=False):
         image_limit=MAX_LARGE_IMAGE_BYTES if original else MAX_IMAGE_BYTES
         if type(item_id) is not int or not 1 <= item_id <= 9223372036854775807:
             raise PreviewUnavailable('Invalid item')
@@ -669,6 +683,17 @@ class PreviewReader:
                         raise ReaderChanged('Rescan changed files before reading')
                     raise PreviewUnavailable('Rescan changed files before previewing')
                 current_revision = _revision(row, info) if operation not in ('preview', 'video', 'audio') else None
+                directory = None
+                if thumbnail or operation == 'thumbnail_revision':
+                    if info.st_size > MAX_ARCHIVE_BYTES:
+                        raise PreviewUnavailable('Archive exceeds preview limit')
+                    # Include member names and CRCs even for same-size rewrites
+                    # with restored timestamps. Only the page read parses them.
+                    directory = _zip_directory(file)
+                    digest = hashlib.sha256(current_revision.encode())
+                    digest.update(directory[2])  # End record, including count and offset.
+                    digest.update(directory[0])
+                    current_revision = digest.hexdigest()
                 etag = _viewer_etag(current_revision, page) if conditional else None
                 unchanged = conditional and if_none_match == etag
                 if revision is not None and revision != current_revision:
@@ -676,7 +701,9 @@ class PreviewReader:
                 if operation in ('tag_source', 'tag_input'):
                     result = {'item_id': item_id, 'revision': current_revision,
                               'kind': 'image' if suffix in IMAGE_MIME else 'cover', 'page': 0}
-                if operation in ('audio_pcm','audio_pcm_source'):
+                if operation == 'thumbnail_revision':
+                    result = current_revision
+                elif operation in ('audio_pcm','audio_pcm_source'):
                     if not 1<=info.st_size<=audio_input.MAX_AUDIO_BYTES:
                         raise PreviewUnavailable('Audio exceeds input limit')
                     result={'item_id':item_id,'revision':current_revision}
@@ -787,7 +814,7 @@ class PreviewReader:
                 else:
                     if info.st_size > MAX_ARCHIVE_BYTES:
                         raise PreviewUnavailable('Archive exceeds preview limit')
-                    has_supported_image = _zip_directory_limit(file)
+                    has_supported_image = _zip_directory_limit(file, directory)
                     if operation == 'tag_source':
                         if not has_supported_image:
                             raise PreviewUnavailable('Archive has no supported image')
@@ -835,7 +862,7 @@ class PreviewReader:
                                 # Stable sort preserves central-directory order for
                                 # duplicate names; open the ZipInfo, not its name.
                                 entry = (min(entries, key=lambda e: natural_key(e.filename))
-                                         if operation in ('preview', 'tag_input', 'cover_input') else
+                                         if page == 0 or operation in ('preview', 'tag_input', 'cover_input') else
                                          sorted(entries, key=lambda e: natural_key(e.filename))[page])
                                 if (entry.flag_bits & 1 or entry.file_size > image_limit
                                         or entry.file_size > max(1, entry.compress_size) * 200):
@@ -846,7 +873,7 @@ class PreviewReader:
                                     with archive.open(entry) as image:
                                         data = image.read(image_limit + 1)
                                 mime = IMAGE_MIME[PurePosixPath(entry.filename).suffix.casefold()]
-                if operation not in ('manifest','video','video_manifest','video_range','video_window','video_coverage_source','video_compat_source','video_compat_manifest','audio','audio_manifest','audio_range','audio_pcm','audio_pcm_source','tag_source','page_catalog','animation_source','image_info','image_manifest','video_frames_ai') and len(data) > image_limit:
+                if operation not in ('thumbnail_revision','manifest','video','video_manifest','video_range','video_window','video_coverage_source','video_compat_source','video_compat_manifest','audio','audio_manifest','audio_range','audio_pcm','audio_pcm_source','tag_source','page_catalog','animation_source','image_info','image_manifest','video_frames_ai') and len(data) > image_limit:
                     raise PreviewUnavailable('Image exceeds preview limit')
                 after = os.fstat(file.fileno())
                 # Verify the path was not replaced while reading, without repeating
@@ -897,7 +924,7 @@ class PreviewReader:
                     return os.fdopen(os.dup(file.fileno()), 'rb'), result
                 if operation == 'tag_source': return result
                 if operation in ('tag_input', 'page_input'): return {'source': result, 'data': data, 'mime': mime}
-                if operation in ('manifest','video_manifest','video_compat_manifest','audio_manifest','page_catalog','animation_source','image_info','image_manifest','video_frames_ai'):
+                if operation in ('thumbnail_revision','manifest','video_manifest','video_compat_manifest','audio_manifest','page_catalog','animation_source','image_info','image_manifest','video_frames_ai'):
                     return result
                 if operation in ('video_range','audio_range'): return data, mime, info.st_size
                 if conditional:return (None if unchanged else data), mime, etag
@@ -924,9 +951,10 @@ def _safe_folder(root, relative):
         if not inner or '.' in PurePosixPath(inner).parts:
             raise PreviewUnavailable('Invalid location')
         directory = _safe_path(root, inner)
-    if not stat.S_ISDIR(win_long_path(directory).stat(follow_symlinks=False).st_mode):
+    info = win_long_path(directory).stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or _reparse(info):
         raise PreviewUnavailable('Folder book is no longer a folder')
-    return directory
+    return directory, info
 
 
 def folder_pages(directory, relative, patterns):
@@ -949,8 +977,7 @@ def folder_pages(directory, relative, patterns):
 
 
 def _check_folder_path(row, directory_info):
-    directory = _safe_folder(row['path'], row['relative_path'])
-    current = directory.stat(follow_symlinks=False)
+    directory, current = _safe_folder(row['path'], row['relative_path'])
     if (current.st_dev, current.st_ino) != (directory_info.st_dev, directory_info.st_ino):
         raise ReaderChanged('Source location changed')
     return directory
@@ -977,18 +1004,23 @@ def _folder_read(row, item_id, operation, page, revision, *, original=False, con
     image_limit=MAX_LARGE_IMAGE_BYTES if original else MAX_IMAGE_BYTES
     relative = row['relative_path']
     try:
-        directory = _safe_folder(row['path'], relative)
-        directory_info = directory.stat(follow_symlinks=False)
-        pages = folder_pages(directory, relative, tuple(json.loads(row['excludes_json'])))
+        directory, directory_info = _safe_folder(row['path'], relative)
+        if operation != 'thumbnail_revision':
+            pages = folder_pages(directory, relative, tuple(json.loads(row['excludes_json'])))
     except FileNotFoundError as error:
         raise PreviewUnavailable('Folder book unavailable') from error
-    size, token = folder_signature(pages)
+    # The catalog signature is sufficient for lookup. Page reads always
+    # compare the actual inventory before and after touching the cover.
+    size, token = ((row['size_bytes'], row['mtime_ns']) if operation == 'thumbnail_revision'
+                   else folder_signature(pages))
     if (size, token) != (row['size_bytes'], row['mtime_ns']):
         if operation != 'preview':
             raise ReaderChanged('Rescan changed files before reading')
         raise PreviewUnavailable('Rescan changed files before previewing')
     identity = [row['root_id'], relative, directory_info.st_dev, directory_info.st_ino, size, token]
     current_revision = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode('utf-8')).hexdigest()
+    if operation == 'thumbnail_revision':
+        return current_revision
     if revision is not None and revision != current_revision:
         raise ReaderChanged('Archive changed; reopen the reader')
     # scandir order is not stable. Natural ties (p1/p01, A/a) must not silently
@@ -1063,8 +1095,7 @@ def _folder_read_pages(row, item_id, pages, revision, *, skip_unavailable=False)
     """Read up to 16 folder-book pages under one directory verification pass."""
     relative = row['relative_path']
     try:
-        directory = _safe_folder(row['path'], relative)
-        directory_info = directory.stat(follow_symlinks=False)
+        directory, directory_info = _safe_folder(row['path'], relative)
         all_pages = folder_pages(directory, relative, tuple(json.loads(row['excludes_json'])))
     except FileNotFoundError as error:
         raise PreviewUnavailable('Folder book unavailable') from error

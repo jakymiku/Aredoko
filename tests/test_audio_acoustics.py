@@ -35,7 +35,7 @@ class DummyEncoder:
         self.profile = DEFAULT_PROFILE
         self.dimension = dimension
         self.available = True
-        self.resident = True
+        self.resident = False
 
     def encode(self, operation, text):
         vec = [0.0] * self.dimension
@@ -274,7 +274,8 @@ class AudioAcousticsTests(unittest.TestCase):
         self.assertIn(jazz['id'], jazz_scores)
         self.assertNotIn(rain['id'], jazz_scores)
         score_val_j, meta_j = jazz_scores[jazz['id']]
-        self.assertGreaterEqual(score_val_j, 0.90)
+        self.assertGreater(score_val_j, 0.0)
+        self.assertLess(score_val_j, 0.25)
         self.assertEqual(meta_j['start_ms'], 8000)
         self.assertIn('ピアノ', meta_j['snippet'])
 

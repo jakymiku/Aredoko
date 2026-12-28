@@ -64,13 +64,27 @@ public static class SimilaritySearch
         if(expectedLimit is <1 or >120 || expectedOffset is <0)throw new ArgumentOutOfRangeException(nameof(expectedLimit));
         try
         {
-            using var doc=JsonDocument.Parse(text);var root=doc.RootElement;
+            using var doc=JsonDocument.Parse(text);
+            return Parse(doc.RootElement,expectedId,expectedPage,expectedLimit,expectedOffset,directAudio,directVideo,directVideoAudio,requirePage:true);
+        }
+        catch(Exception ex) when(ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException(AppText.L("類似検索の応答を読み取れません。検索をやり直してください。", "Unable to read similarity search response. Please search again."),ex);
+        }
+    }
+
+    internal static SearchResponse Parse(JsonElement root,int expectedId,int expectedPage,int expectedLimit=60,int? expectedOffset=null,bool directAudio=false,bool directVideo=false,bool directVideoAudio=false,bool requirePage=true)
+    {
+        if((directAudio?1:0)+(directVideo?1:0)+(directVideoAudio?1:0)>1)throw new ArgumentException("Select one direct similarity mode");
+        if(expectedLimit is <1 or >120 || expectedOffset is <0)throw new ArgumentOutOfRangeException(nameof(expectedLimit));
+        try
+        {
             var status=root.GetProperty("similarity_status").GetString();
             var revision=root.GetProperty("origin_revision").GetString();
             var profile=root.GetProperty("profile").GetString();
             var source=root.GetProperty("source").GetString();
             var originKind=root.TryGetProperty("origin_kind",out var okProp)?okProp.GetString():null;
-            if(root.GetProperty("origin_id").GetInt32()!=expectedId||root.GetProperty("page").GetInt32()!=expectedPage||
+            if(root.GetProperty("origin_id").GetInt32()!=expectedId||(requirePage&&root.GetProperty("page").GetInt32()!=expectedPage)||
                root.GetProperty("mode").GetString()!=(directVideoAudio?"video-audio-similar":directVideo?"video-similar":directAudio?"audio-similar":"similar")||
                (directVideoAudio?source!="video-audio-direct":directVideo?source!="video-direct":directAudio?source!="audio-direct":source is not ("cover" or "acoustic"))||
                root.GetProperty("score_kind").GetString()!="cosine"||root.GetProperty("limit").GetInt32()!=expectedLimit||
@@ -81,7 +95,7 @@ public static class SimilaritySearch
                ((source is "video-direct" or "video-audio-direct") && originKind != "video")||
                (source is "acoustic" or "audio-direct" && originKind != "audio"))
                 throw new InvalidDataException(AppText.L("類似検索の応答が要求と一致しません。検索をやり直してください。", "Similarity search response does not match request. Please search again."));
-            var result=Protocol.ParseSearch(text);
+            var result=Protocol.ParseSearch(root);
             if(result.Total<0||(!result.SearchComplete&&result.Total>10000)||result.Items.Count>expectedLimit||result.Items.Count>result.Total||
                (result.SearchComplete&&result.Total!=result.IndexedTotal)||
                (status!="ready"&&(result.Total!=0||result.Items.Count!=0))||

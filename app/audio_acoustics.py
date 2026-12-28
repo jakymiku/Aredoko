@@ -235,7 +235,7 @@ class AudioAcousticVectors:
         query_norm = normalize(query).strip()
         if not query_norm:
             return {}
-        query_words = [w for w in query_norm.split() if w]
+        query_words = [w for w in query_norm.split() if len(w) >= 2 or not ('\u3040' <= w <= '\u309f')]
 
         rec_count = 0
         with self.ai.store.connect() as db:
@@ -273,16 +273,16 @@ class AudioAcousticVectors:
                             continue
                         if query_norm == desc_norm:
                             score = 0.98
-                        elif query_norm in desc_norm or desc_norm in query_norm:
-                            score = 0.92
-                        elif any(
-                            (qw in desc_norm or desc_norm in qw)
-                            for qw in query_words
-                            if len(qw) >= 2 or not ('\u3040' <= qw <= '\u309f')
-                        ):
-                            score = 0.85
                         else:
-                            continue
+                            # Partial descriptors compete with text/speech cosine
+                            # via max() before fusion. Keep them below 0.25 and
+                            # discount matches covering little of either phrase.
+                            if query_norm in desc_norm or desc_norm in query_norm:
+                                overlap = min(len(query_norm), len(desc_norm))
+                            else:
+                                overlap = max((min(len(word), len(desc_norm)) for word in query_words
+                                               if word in desc_norm or desc_norm in word), default=0)
+                            score = 0.25 * overlap / max(len(query_norm), len(desc_norm))
                         if score > best_match_score:
                             best_match_score = score
                             best_match_term = desc

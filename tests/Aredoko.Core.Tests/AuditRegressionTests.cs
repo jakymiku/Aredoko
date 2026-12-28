@@ -93,9 +93,14 @@ static class AuditRegressionTests
         catch (OperationCanceledException) { cancelled = true; }
         check(sourceEntered && cancelled && pageCache.Count == 1, "ViewerPageCache preserves valid entry on in-flight source OperationCanceledException");
 
-        // Protocol null coverage_limit does not crash.
+        // Protocol null coverage_limit does not crash & JsonElement overload matches string overload.
         var nullCov = Protocol.ParseSearch("""{"total":0,"items":[],"coverage_limit":null}""");
         check(nullCov.CoverageLimit is null, "Protocol.ParseSearch tolerates null coverage_limit");
+        using (var elemDoc = System.Text.Json.JsonDocument.Parse("""{"total":1,"items":[{"id":7,"title":"test.png","kind":"image","tags":["a"],"shelf":"","favorite":false,"reviewed":true}]}"""))
+        {
+            var fromElem = Protocol.ParseSearch(elemDoc.RootElement);
+            check(fromElem.Total == 1 && fromElem.Items.Count == 1 && fromElem.Items[0].Id == 7, "Protocol.ParseSearch(JsonElement) parses items directly");
+        }
 
         // ErrorText & UiStrings new translations.
         var prevLang = AppText.CurrentLanguage;

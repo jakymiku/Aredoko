@@ -12,6 +12,7 @@ import threading
 import time
 
 import native_accel
+from library_index import is_folder_book
 from previews import PreviewUnavailable, PreviewBusyError, ReaderChanged
 from image_animations import (
     MAX_IMAGE_PIXELS,
@@ -161,20 +162,32 @@ class ThumbnailCache:
         if kind == 'image':
             info = self.previews.image_info(item_id)
         elif kind in ('book', 'archive'):
-            info = self.previews.manifest(item_id)
+            return kind, self.previews.thumbnail_revision(item_id)
         elif kind == 'video':
             info = self.previews.video_manifest(item_id)
         else:
             raise PreviewUnavailable('No derived thumbnail for this media')
         return kind, info['revision']
 
-    def _validate(self, item_id, kind, revision, result):
-        if self._probe(item_id) != (kind, revision):
+    def _validate(self, item_id, kind, revision, result, *, from_disk=False):
+        if kind in ('image', 'video'):
+            if self._probe(item_id) != (kind, revision):
+                raise ReaderChanged('Thumbnail source changed')
+            return
+        item = self.previews.catalog.get(item_id)
+        if item['kind'] != kind:
             raise ReaderChanged('Thumbnail source changed')
-        if kind not in ('image', 'video'):
-            data, _, tag = self.previews.page_source(item_id, 0, revision, result[1])
-            if data is not None or tag != result[1]:
-                raise ReaderChanged('Thumbnail page changed')
+        # Builders and RAM entries have already passed the ZIP page checks
+        # for this exact directory digest. Recheck scope and source identity.
+        # Disk entries must pass the page checks before promotion.
+        # Folders need the live inventory and the cover's own handle identity.
+        if not from_disk and not is_folder_book(item['relative_path']):
+            if self.previews.thumbnail_revision(item_id) != revision:
+                raise ReaderChanged('Thumbnail source changed')
+            return
+        data, _, tag = self.previews.thumbnail_page(item_id, revision, result[1])
+        if data is not None or tag != result[1]:
+            raise ReaderChanged('Thumbnail page changed')
 
     def _put_ram(self, key, result):
         data = result[0]
@@ -238,7 +251,7 @@ class ThumbnailCache:
                     job.visible_waiters += priority == 'visible'
                     self.changed.notify_all()
         if result is not None:
-            self._source_call(lambda: self._validate(item_id, kind, revision, result), cancelled)
+            self._source_call(lambda: self._validate(item_id, kind, revision, result, from_disk=from_disk), cancelled)
             with self.lock:
                 if self.closed or cancelled():
                     raise ThumbnailCancelled()
@@ -321,7 +334,7 @@ class ThumbnailCache:
                 png = self._decode(source, edge, stopped)
                 self.previews.validate_animation(item_id, revision, source)
             return png, None
-        data, _, tag = self._source_call(lambda: self.previews.page_source(item_id, 0, revision), stopped)
+        data, _, tag = self._source_call(lambda: self.previews.thumbnail_page(item_id, revision), stopped)
         with io.BytesIO(data) as source:
             png = self._decode(source, edge, stopped)
         self._source_call(lambda: self._validate(item_id, kind, revision, (png, tag)), stopped)

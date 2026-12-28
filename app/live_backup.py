@@ -5,11 +5,13 @@ files are never read; frontend settings may be supplied as validated bytes.
 """
 from contextlib import ExitStack,closing,contextmanager
 from dataclasses import dataclass
+from datetime import datetime,timezone
 from pathlib import Path
-import json,os,secrets,shutil,sqlite3,time
-from storage_backup import (backup,_budget,_stores,_profiles,_read_small,_configuration,
-                            _write,_profile_suffix,_database,DEFAULT_MAX_BYTES,RecoveryError,CATALOG,NAME)
-from storage_lease import plain_path,identity,StorageBusyError
+import json,os,platform,secrets,shutil,sqlite3,time
+from storage_backup import (_budget,_stores,_profiles,_read_small,_configuration,
+                            _write,_profile_suffix,_database,_entry,_sealed,_connect,_validate_manifest,
+                            DEFAULT_MAX_BYTES,RecoveryError,CATALOG,NAME,FORMAT,VERSION)
+from storage_lease import plain_path,identity,storage_lease,StorageBusyError
 
 @dataclass(frozen=True)
 class BackupSelection:
@@ -50,7 +52,9 @@ def capture_live(catalog,output,*,quiesce,selection=BackupSelection(),settings=N
     try:
         report('waiting')
         # Safe operation boundaries, not a raw file copy of a live SQLite DB.
-        with _catalog_boundary(catalog,check),quiesce(cancelled=cancelled),ExitStack() as stack:
+        with ExitStack() as readers, ExitStack() as boundary:
+            boundary.enter_context(_catalog_boundary(catalog,check))
+            boundary.enter_context(quiesce(cancelled=cancelled))
             catalog._require_idle();check();report('capturing')
             stores=_stores(source) if selection.vectors else []
             paths=[source,*stores];sources=[];reserved=[];configs=[];config_sources=[];directory_profiles=[]
@@ -82,28 +86,42 @@ def capture_live(catalog,output,*,quiesce,selection=BackupSelection(),settings=N
                     data=b'{"version":1,"profile":"default"}';_configuration('ai_settings',data)
                     configs.append(('settings/ai-settings.json',data,'ai_settings'))
             for path in paths:
-                expected=identity(path);guard=stack.enter_context(closing(sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=1)))
+                check()
+                expected=identity(path);guard=boundary.enter_context(closing(_connect(path,'rw')))
                 try:guard.execute('BEGIN IMMEDIATE')
                 except sqlite3.OperationalError as error:raise StorageBusyError('Database busy at backup boundary') from error
-                stack.callback(guard.rollback);reserved.append((path,guard,expected))
+                boundary.callback(guard.rollback);reserved.append((path,expected))
             # Reserve every database before pinning any reader, including
             # cooperating external SQLite writers, so the cut is cross-DB.
-            for path,_,expected in reserved:
-                reader=stack.enter_context(closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)))
-                reader.execute('PRAGMA trusted_schema=OFF');reader.execute('BEGIN');reader.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+            for path,expected in reserved:
+                check()
+                reader=readers.enter_context(closing(_connect(path)))
+                reader.execute('BEGIN');reader.execute('SELECT count(*) FROM sqlite_schema').fetchone()
                 if identity(path)!=expected:raise RecoveryError('Database identity changed during capture')
                 sources.append((path,reader,expected))
             estimate=sum(db.execute('PRAGMA page_count').fetchone()[0]*db.execute('PRAGMA page_size').fetchone()[0] for _,db,_ in sources)+sum(len(data) for _,data,_ in configs)
             if estimate>limit:raise RecoveryError('Backup exceeds byte limit')
-            if shutil.disk_usage(parent).free<3*estimate+16*1024**2:raise RecoveryError('Insufficient free space')
-            # All read snapshots are pinned while writers were reserved. Once
-            # pinned, SQLite readers can copy without exclusive writer locks.
-            for _,guard,_ in reserved:guard.rollback()
-            started=time.monotonic();done=0
+            report('capturing',0,estimate)
+            if selection.vectors and _stores(source)!=stores:raise RecoveryError('Storage membership changed')
+            if selection.settings:
+                if _profiles(profiles)!=directory_profiles:raise RecoveryError('Profile membership changed during capture')
+                for path,data,budget in config_sources:
+                    if _read_small(path,budget)!=data:raise RecoveryError('Settings changed during capture')
+            # Each explicit read transaction now owns the same cut. Release
+            # reservations, writer fence and catalog guard before copying.
+            boundary.close()
+            check()
+            if shutil.disk_usage(parent).free<2*estimate+8*1024**2:raise RecoveryError('Insufficient free space')
+            started=time.monotonic();done=0;snapshots=[]
             for index,(path,reader,expected) in enumerate(sources):
+                check()
                 role='catalog' if index==0 else 'vectors'
-                relative=CATALOG if index==0 else CATALOG+_profile_suffix(_database(path,role)[1])
-                with closing(sqlite3.connect(stage/relative)) as target:
+                relative=CATALOG+path.name[len(source.name):]
+                destination=stage/relative
+                plain_path(destination,missing=True).touch(exist_ok=False)
+                captured=identity(destination)
+                _sealed(destination)
+                with closing(_connect(destination,'rw')) as target:
                     page_size=reader.execute('PRAGMA page_size').fetchone()[0]
                     def copying(status,remaining,total):
                         check()
@@ -112,30 +130,73 @@ def capture_live(catalog,output,*,quiesce,selection=BackupSelection(),settings=N
                         if time.monotonic()-started>600:raise RecoveryError('Capture time limit exceeded')
                         report('capturing',done+(total-remaining)*page_size,estimate)
                     reader.backup(target,pages=256,progress=copying,sleep=.01);target.execute('PRAGMA journal_mode=DELETE');target.commit()
-                done+=(stage/relative).stat().st_size
-                if identity(path)!=expected:raise RecoveryError('Database identity changed during capture')
-                check();_database(stage/relative,role)
-            for relative,data,_ in configs:_write(stage/relative,data)
-            if selection.settings:
-                if _profiles(profiles)!=directory_profiles:raise RecoveryError('Profile membership changed during capture')
-                for path,data,budget in config_sources:
-                    if _read_small(path,budget)!=data:raise RecoveryError('Settings changed during capture')
-            # Source reader transactions close here; no long-lived WAL snapshot
-            # remains while the sealed staging databases are packaged/hashed.
+                reader.rollback()
+                done+=destination.stat().st_size
+                if identity(plain_path(path))!=expected:raise RecoveryError('Database identity changed during capture')
+                snapshots.append((relative,role,captured))
+
+        # These sealed copies are the actual payload. Only a redacted catalog
+        # needs verification both before executing DELETE and after mutation.
         report('packing')
-        result=backup(stage/CATALOG,output,
-            settings=stage/'settings/ai-settings.json' if any(role=='ai_settings' for _,_,role in configs) else None,
-            viewer_settings=stage/'settings/viewer-settings.json' if any(role=='viewer_settings' for _,_,role in configs) else None,
-            profiles=stage/'profiles' if (stage/'profiles').is_dir() else None,
-            tagger_profiles=sorted((stage/'tagger-profiles').glob('*.json')) if (stage/'tagger-profiles').is_dir() else (),
-            active_profile=active_profile if selection.settings else None,
-            active_tagger_profile=active_tagger_profile if selection.settings else None,
-            active_profile_data=active_profile_data if selection.settings else None,
-            active_tagger_data=active_tagger_data if selection.settings else None,
-            active_profile_override=active_profile_override if selection.settings else None,
-            include_vectors=selection.vectors,include_history=selection.history,include_reader_progress=selection.reader_progress,
-            max_bytes=limit,cancelled=cancelled,publish=publish)
-        return {**result,'selection':{'settings':selection.settings,'history':selection.history,'reader_progress':selection.reader_progress,'vectors':selection.vectors}}
+        entries=[];missing=[];verified={}
+        if not selection.history:missing.append('view_history')
+        if not selection.reader_progress:missing.append('reader_progress')
+        with storage_lease(stage/CATALOG):
+            for relative,role,captured in snapshots:
+                check()
+                path=plain_path(stage/relative)
+                if identity(path)!=captured:raise RecoveryError('Snapshot identity changed')
+                _sealed(path)
+                verified[path]=path.stat()
+                schema,profile=_database(path,role)
+                if role=='vectors' and relative!=CATALOG+_profile_suffix(profile):
+                    raise RecoveryError('Vector namespace filename mismatch')
+                if role=='catalog' and missing:
+                    with closing(_connect(path,'rw')) as db, db:
+                        if not selection.history:db.execute('DELETE FROM view_history')
+                        if not selection.reader_progress:db.execute('DELETE FROM reader_progress')
+                    verified[path]=path.stat()
+                    if _database(path,role)!=(schema,profile):raise RecoveryError('Snapshot schema mismatch')
+                check()
+                entries.append(_entry(stage,relative,role,schema=schema,profile=profile))
+            for relative,data,role in configs:
+                check()
+                _write(stage/relative,data)
+                verified[stage/relative]=(stage/relative).stat()
+                entries.append(_entry(stage,relative,role))
+        roles={role for _,_,role in configs}
+        for role,name in [('ai_settings','ai_settings'),('viewer_settings','viewer_settings'),
+                          ('profile','profiles'),('tagger_profile','tagger_profiles')]:
+            if role not in roles:missing.append(name)
+        active={'ai_profile':None,'tagger_profile':None,'ai_override':False}
+        if selection.settings:
+            active['ai_profile']='active/ai-profile.json' if active_profile_data is not None else 'profiles/'+active_profile if active_profile else None
+            active['tagger_profile']='active/tagger-profile.json' if active_tagger_data is not None else 'tagger-profiles/'+active_tagger_profile if active_tagger_profile else None
+            active['ai_override']=active_profile is not None if active_profile_override is None else active_profile_override
+        manifest={'format':FORMAT,'version':VERSION,'created_at':datetime.now(timezone.utc).isoformat(),
+                  'runtime':{'python':platform.python_version(),'platform':platform.system()},
+                  'cache_policy':'included' if selection.vectors else 'omitted','not_included':missing,
+                  'entries':entries,'active_selection':active}
+        used=_validate_manifest(manifest,limit)
+        payload=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
+
+        def commit():
+            if identity(plain_path(stage,directory=True))!=owned:raise RecoveryError('Capture staging identity changed')
+            if plain_path(output,missing=True,directory=True).exists():raise RecoveryError('Output must be a new directory')
+            # Publication may have waited behind cancellation. Do not rename a
+            # replaced payload or a database reopened for writing meanwhile.
+            for path,before in verified.items():
+                after=plain_path(path).stat()
+                if not os.path.samestat(before,after) or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+                    raise RecoveryError('Bundle file changed')
+                if path.suffix=='.sqlite':_sealed(path)
+            _write(stage/'manifest.json',payload)
+            stage.rename(output)
+        check()
+        if publish is None:commit()
+        else:publish(commit)
+        return {'directory':str(output),'files':len(entries),'bytes':used,'cache_policy':manifest['cache_policy'],
+                'selection':{'settings':selection.settings,'history':selection.history,'reader_progress':selection.reader_progress,'vectors':selection.vectors}}
     finally:
         # Recursive cleanup is restricted to the freshly created absolute
         # staging child and its original physical identity. Never remove output.

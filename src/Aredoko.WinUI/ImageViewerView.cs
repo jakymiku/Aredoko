@@ -116,7 +116,7 @@ internal sealed class ImageViewerView : Grid, IDisposable, IViewerWindowTitle
         viewport.Style = (Style)Application.Current.Resources["ImageViewerCanvasStyle"];
         canvas.Children.Add(image); viewport.Content = canvas; Children.Add(viewport);
         ViewerInputGestures.AttachPan(viewport);
-        viewport.SizeChanged += (_, _) => FitImage();
+        viewport.SizeChanged += (_, _) => { FitImage(); UpdateControls(); };
         viewport.ViewChanged += (_, _) => UpdateControls();
         ViewerChromeController.StylePillButton(favorite.Button);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, HorizontalAlignment = HorizontalAlignment.Center };

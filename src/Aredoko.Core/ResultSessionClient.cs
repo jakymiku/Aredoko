@@ -80,7 +80,7 @@ public sealed class ResultSessionClient(HttpClient client,HttpClient? creationCl
         }
     }
 
-    internal static async Task<JsonObject> SendAsync(HttpClient client, string action, JsonObject payload, CancellationToken cancellation)
+    internal static async Task<byte[]> SendBytesAsync(HttpClient client, string action, JsonObject payload, CancellationToken cancellation)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/library/results/" + action)
         { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") };
@@ -89,16 +89,26 @@ public sealed class ResultSessionClient(HttpClient client,HttpClient? creationCl
             throw new InvalidDataException("Invalid result response size");
         await using var source = await response.Content.ReadAsStreamAsync(cancellation);
         var bytes = new byte[(int)length]; await source.ReadExactlyAsync(bytes, cancellation);
-        var root = JsonNode.Parse(bytes)?.AsObject() ?? throw new InvalidDataException("Invalid result response");
-        if (response.StatusCode == HttpStatusCode.Gone ||
-            response.StatusCode == HttpStatusCode.Conflict && root["error_code"]?.GetValue<string>() == "result_session_changed")
+        if (response.StatusCode == HttpStatusCode.Gone || response.StatusCode == HttpStatusCode.Conflict)
         {
-            var aiIndexing = root["ai_indexing"] is JsonValue flag && flag.TryGetValue<bool>(out var active) && active;
-            throw new ResultSessionException(response.StatusCode, root["conditions"]?.ToJsonString(), root["current_id"]?.GetValue<int>(), aiIndexing);
+            var root = JsonNode.Parse(bytes)?.AsObject() ?? throw new InvalidDataException("Invalid result response");
+            if (response.StatusCode == HttpStatusCode.Gone ||
+                root["error_code"]?.GetValue<string>() == "result_session_changed")
+            {
+                var aiIndexing = root["ai_indexing"] is JsonValue flag && flag.TryGetValue<bool>(out var active) && active;
+                throw new ResultSessionException(response.StatusCode, root["conditions"]?.ToJsonString(), root["current_id"]?.GetValue<int>(), aiIndexing);
+            }
+            throw new InvalidOperationException(ErrorText.FromResponse(root.ToJsonString(), (int)response.StatusCode));
         }
         if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException(ErrorText.FromResponse(root.ToJsonString(), (int)response.StatusCode));
-        return root;
+            throw new InvalidOperationException(ErrorText.FromResponse(Encoding.UTF8.GetString(bytes), (int)response.StatusCode));
+        return bytes;
+    }
+
+    internal static async Task<JsonObject> SendAsync(HttpClient client, string action, JsonObject payload, CancellationToken cancellation)
+    {
+        var bytes = await SendBytesAsync(client, action, payload, cancellation);
+        return JsonNode.Parse(bytes)?.AsObject() ?? throw new InvalidDataException("Invalid result response");
     }
 }
 
@@ -124,35 +134,59 @@ public sealed class ResultSession(HttpClient client, string id, JsonObject condi
         Validate(root);
     }
 
+    private void ValidateElement(JsonElement root)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        if (!root.TryGetProperty("session_id", out var sid) || sid.ValueKind != JsonValueKind.String || sid.GetString() != id ||
+            !root.TryGetProperty("conditions", out var cond) || !JsonNode.DeepEquals(JsonNode.Parse(cond.GetRawText()), conditions))
+            throw new InvalidDataException("Result identity or conditions changed");
+    }
+
     public async Task<SearchResponse> RangeAsync(int offset, int limit, CancellationToken cancellation)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         if (offset < 0 || limit is < 1 or > 120) throw new ArgumentOutOfRangeException(nameof(offset));
-        var root = await ResultSessionClient.SendAsync(client, "range", new JsonObject
+        var bytes = await ResultSessionClient.SendBytesAsync(client, "range", new JsonObject
         { ["session_id"] = id, ["offset"] = offset, ["limit"] = limit }, cancellation);
-        Validate(root);
-        if (root["offset"]?.GetValue<int>() != offset || root["limit"]?.GetValue<int>() != limit ||
-            root["total"]?.GetValue<int>() != Total || root["state"]?.GetValue<string>() != "ready" ||
-            root["items"] is not JsonArray items || items.Count != Math.Min(limit, Math.Max(0, Total - offset)))
-            throw new InvalidDataException("Invalid frozen result range");
-        if (conditions["mode"]?.GetValue<string>() is "similar" or "audio-similar" or "video-similar" or "video-audio-similar")
+        try
         {
-            root["page"] = offset / limit;
-            return SimilaritySearch.Parse(root.ToJsonString(), conditions["item_id"]!.GetValue<int>(), offset / limit, limit, offset,
-                directAudio:conditions["mode"]!.GetValue<string>()=="audio-similar",
-                directVideo:conditions["mode"]!.GetValue<string>()=="video-similar",
-                directVideoAudio:conditions["mode"]!.GetValue<string>()=="video-audio-similar");
+            using var doc = JsonDocument.Parse(bytes);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Invalid result response");
+            ValidateElement(root);
+            if (!root.TryGetProperty("offset", out var offProp) || offProp.ValueKind != JsonValueKind.Number || offProp.GetInt32() != offset ||
+                !root.TryGetProperty("limit", out var limProp) || limProp.ValueKind != JsonValueKind.Number || limProp.GetInt32() != limit ||
+                !root.TryGetProperty("total", out var totProp) || totProp.ValueKind != JsonValueKind.Number || totProp.GetInt32() != Total ||
+                !root.TryGetProperty("state", out var stateProp) || stateProp.ValueKind != JsonValueKind.String || stateProp.GetString() != "ready" ||
+                !root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array ||
+                items.GetArrayLength() != Math.Min(limit, Math.Max(0, Total - offset)))
+                throw new InvalidDataException("Invalid frozen result range");
+            var mode = conditions["mode"]?.GetValue<string>();
+            if (mode is "similar" or "audio-similar" or "video-similar" or "video-audio-similar")
+            {
+                return SimilaritySearch.Parse(root, conditions["item_id"]!.GetValue<int>(), offset / limit, limit, offset,
+                    directAudio: mode == "audio-similar",
+                    directVideo: mode == "video-similar",
+                    directVideoAudio: mode == "video-audio-similar",
+                    requirePage: false);
+            }
+            var result = Protocol.ParseSearch(root);
+            var sourceStr = root.TryGetProperty("source", out var srcProp) && srcProp.ValueKind == JsonValueKind.String ? srcProp.GetString() : null;
+            if (mode == "video-direct" &&
+                (sourceStr != "video-direct" || result.Items.Any(row => row.VideoMatchSource != "direct-video" || row.SimilarityOriginId is not null)))
+                throw new InvalidDataException("Invalid direct-video result namespace");
+            if (mode == "video-audio-direct" &&
+                (sourceStr != "video-audio-direct" || result.Items.Any(row => row.AudioMatchSource != "video-audio" || row.SimilarityOriginId is not null)))
+                throw new InvalidDataException("Invalid video-audio result namespace");
+            if (result.Items.Any(row => row.Id < 1) || result.Items.Select(row => row.Id).Distinct().Count() != result.Items.Count)
+                throw new InvalidDataException("Invalid frozen result identities");
+            return result;
         }
-        var result = Protocol.ParseSearch(root.ToJsonString());
-        if(conditions["mode"]?.GetValue<string>()=="video-direct" &&
-            (root["source"]?.GetValue<string>()!="video-direct" || result.Items.Any(row=>row.VideoMatchSource!="direct-video" || row.SimilarityOriginId is not null)))
-            throw new InvalidDataException("Invalid direct-video result namespace");
-        if(conditions["mode"]?.GetValue<string>()=="video-audio-direct" &&
-            (root["source"]?.GetValue<string>()!="video-audio-direct" || result.Items.Any(row=>row.AudioMatchSource!="video-audio" || row.SimilarityOriginId is not null)))
-            throw new InvalidDataException("Invalid video-audio result namespace");
-        if (result.Items.Any(row => row.Id < 1) || result.Items.Select(row => row.Id).Distinct().Count() != result.Items.Count)
-            throw new InvalidDataException("Invalid frozen result identities");
-        return result;
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException("Invalid frozen result range", ex);
+        }
     }
 
     public async Task<IReadOnlyList<ResultPosition>> LocateAsync(IReadOnlyList<int> itemIds,CancellationToken cancellation)

@@ -72,7 +72,8 @@ class DisabledAI:
     def status(self):
         return {'available':False,'state':'failed','processed':0,'total':0,'indexed':0,
                 'skipped':0,'error':self.error,'status_code':self.status_code,
-                'model':'未導入','model_id':'none','profile':'none','modalities':[],
+                'model':'未導入' if self.status_code=='model_missing' else '利用不可',
+                'model_id':'none','profile':'none','modalities':[],
                 'resident':False,'worker_state':'unloaded','limit':MAX_ITEMS,
                 'runtime_verification':{'state':'idle','files_done':0,'files_total':0,'bytes_done':0,'bytes_total':0,'elapsed_seconds':0.0,'slow':False,'error':''}}
     def start(self,*args,**kwargs): raise AIUnavailable(self.status()['error'])
@@ -125,11 +126,26 @@ def create_ai(catalog,profile_path=None,ranking='mean-rrf',*,ai_python=None,mode
     try:
         profile=load_profile(profile_path) if profile_definition is None else profile_definition
         if not isinstance(profile,ModelProfile):raise ValueError('Invalid model definition')
-        return AISearch(catalog,EncoderProcess(worker_python(repo,ai_python),profile.model_path(repo,models_root=models_root),profile),ranking=ranking)
-    except (ValueError, KeyError, json.JSONDecodeError):
+        encoder=EncoderProcess(worker_python(repo,ai_python),profile.model_path(repo,models_root=models_root),profile)
+    except (ValueError, KeyError):
         return DisabledAI(error='モデル設定が無効または破損しています。「設定」からプロファイルを選び直してください。', status_code='corrupt_profile')
-    except (AIUnavailable,sqlite3.DatabaseError,OSError):
-        return DisabledAI(error='AI環境（モデル・Python）が未導入です。名前・タグの文字検索、棚・整理、閲覧はそのまま利用できます。', status_code='model_missing')
+    except (AIUnavailable,OSError):
+        return DisabledAI()
+
+    # AISearch opens the profile's vector store before starting any worker.
+    # Keep SQLite details and local paths out of the public status.
+    try:
+        return AISearch(catalog,encoder,ranking=ranking)
+    except AIUnavailable as error:
+        if str(error)=='Vector profile mismatch':
+            return DisabledAI('AI索引とモデルのプロファイルが一致しません。「設定」でプロファイルを確認してください。', 'corrupt_profile')
+        if str(error).startswith('Unsupported vector store user_version '):
+            return DisabledAI('このバージョンではAI索引を開けません。Aredokoを更新してください。', 'stale_index')
+        return DisabledAI('AI索引を初期化できませんでした。名前・タグ検索は利用できます。', 'stale_index')
+    except (sqlite3.DatabaseError,OSError,json.JSONDecodeError,UnicodeDecodeError):
+        return DisabledAI('AI索引を読み込めません。索引の破損や保存先のアクセス権を確認してください。名前・タグ検索は利用できます。', 'stale_index')
+    except ValueError:
+        return DisabledAI('AI検索の設定が無効です。「設定」で検索方法を確認してください。', 'corrupt_profile')
 
 def create_intent(enabled=False,question_set='v2-hybrid',check_order=True,*,ai_python=None,models_root=None):
     repo=Path(__file__).resolve().parents[1]

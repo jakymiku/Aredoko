@@ -304,7 +304,6 @@ public sealed partial class MainPage
             var window = resultWindow ?? throw new InvalidOperationException("Result window is unavailable");
             var result = await window.ReadAsync(checked(requestedPage * pageSize), pageSize, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            if(session.Total>MaxVirtualSlots)_ = WarmResultWindowAsync(window, cancellation);
             return result;
         }
         catch(OperationCanceledException) when(reuse&&cancellation.IsCancellationRequested&&
@@ -324,14 +323,6 @@ public sealed partial class MainPage
             }
             throw;
         }
-    }
-
-    private static async Task WarmResultWindowAsync(ResultWindow window, CancellationToken cancellation)
-    {
-        try { await window.PrefetchAsync(cancellation); }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
-        catch (Exception ex) { AppLog.Error(ex); } // foreground range revalidates and explains expiry
     }
 
     private async Task RestoreViewerSelectionAsync(int itemId, int ordinal, ResultSession session, bool detailsWereOpen)

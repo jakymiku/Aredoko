@@ -16,7 +16,7 @@ internal static class VisualAssets
     }
     internal static void State(Image image,string? state)
     {
-        state=state is "greeting" or "searching" or "found" or "no_results" or "indexing" or "completed" or "error"?state:null;
+        state=state is "greeting" or "searching" or "no_results" or "indexing" or "completed" or "error"?state:null;
         if(Equals(image.Tag,state))return;
         image.Tag=state;image.Visibility=state is null?Visibility.Collapsed:Visibility.Visible;
         var file=state=="greeting"?"aredoko_mascot_greeting_512.png":$"aredoko_state_{state}_512.png";

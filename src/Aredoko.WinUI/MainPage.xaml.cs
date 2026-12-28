@@ -1266,7 +1266,10 @@ public sealed partial class MainPage : Page
     }
     private void ItemListContainer_SizeChanged(object sender,SizeChangedEventArgs args)
     {
-        if(itemSizeReady)UpdateItemSizes();
+        if(!itemSizeReady)return;
+        if(args.PreviousSize.Width<1){UpdateItemSizes();return;}
+        if(Math.Abs(args.NewSize.Width-args.PreviousSize.Width)<0.5)return;
+        itemSizeTimer.Stop();itemSizeTimer.Start();
     }
     private void ItemSizeSlider_ValueChanged(object sender,Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs args)
     {

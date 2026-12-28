@@ -93,6 +93,8 @@ class ThumbnailDisk:
                                     needs_recreate = True
             except (sqlite3.Error, OSError, ValueError):
                 needs_recreate = True
+        else:
+            needs_recreate = True
 
         if needs_recreate:
             if db is not None:
