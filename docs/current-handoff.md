@@ -3,21 +3,25 @@
 **唯一の正本**。古い完了報告・計画の「次の作業」よりこの文書を優先する。
 
 ## 現行HEAD・最新候補/予備
-- GitHub の `main`（`origin/main` 同期済み）は Windows 製品版の現行ソース（狭幅レイアウト崩れ全面修正・設定画面AI統合・ログ管理/スキップ永続化・AI索引高速化・PR #7・Windows 20項目修正を反映済み）。
-- 最新公開ビルドは **Build 73（`v0.1.5-alpha` プレリリース公開済み：`https://github.com/jakymiku/Aredoko/releases/tag/v0.1.5-alpha`）** `dist/portable-managed-20261201-73`（`source_revision: 8d045a12eaceb34defe8272fb26945423dd549f0`、Windows x64 ZIP `199,791,035` bytes、SHA-256 `c1083ee8874acb943b41cf0ade6c8a15c65aca3442a96d513bee5a08a11eb140`）。`Aredoko.WinUI` Portable（`frontend-product73`）＋現行バックエンドで梱包し、`Aredoko.exe --self-test`（`0`）・`launch_release.py --verify-only`・`verify_release`（537 manifest / 539 files、`507,888,729` bytes）・ZIP `testzip()` 照合（539 エントリ）・GitHub アセット 9 件アップロード完了。一式控えは `dist/github-release-build73`。
-- ローカル直前控えは **Build 72（`v0.1.4-alpha`）**（`dist/portable-managed-20261128-72` / `dist/github-release-build72`）、**Build 71**（`dist/portable-managed-20261128-71`）、**Build 69**（`dist/portable-managed-20261128-69`）、旧公開控え **Build 67（`v0.1.3-alpha`）**（`dist/portable-managed-20261128-67` / `dist/github-release-build67`）。
+- GitHub の `main`（`origin/main` 同期済み）は Windows 製品版の現行ソース（Waves 1–6：バックアップ/ログ安全化・重大バグ一掃・AI/SQLite/サムネイル/起動高速化・Bootstrap 堅牢化・曖昧日本語ハイブリッド AI 検索・スコープ付きスキップ再試行・`WDTagger` 短命常駐化を反映済み）。
+- 最新公開ビルドは **Build 74（`v0.1.6-alpha` 公開済み：`https://github.com/jakymiku/Aredoko/releases/tag/v0.1.6-alpha`）** `dist/portable-managed-20261229-74`（`version: alpha-managed-20261229-74`、`source_revision: 1504b884f1e285d9015d09d1611c813a7a29e5c4`、Windows x64 ZIP `217,114,557` bytes、SHA-256 `a6dac9042fd585a0cc05e95af26c35e1c98f52e56209c2f9ddae3e62682c35e3`）。`Aredoko.WinUI` Portable（`frontend-product74`）＋現行バックエンド＋`aredoko_native.dll`＋新 `Aredoko.exe`/`PythonSetup.exe` で梱包し、`Aredoko.exe --self-test`（`0`）・`launch_release.py --verify-only`・`verify_release`（536 manifest / 538 ZIP エントリ、`507,573,850` bytes）・ZIP `testzip()` 照合・GitHub アセット 9 件アップロード完了。一式控えは `dist/github-release-build74`。デスクトップショートカット（`C:\AI\Aredoko_alpha\Aredoko\Aredoko.exe`）も Build 74 へ反映済み（直前控え `C:\AI\Aredoko_alpha\Aredoko.before-build74-*`）。
+- ローカル直前控えは **Build 73（`v0.1.5-alpha`）**（`dist/portable-managed-20261201-73` / `dist/github-release-build73`）、**Build 72（`v0.1.4-alpha`）**（`dist/portable-managed-20261128-72`）。
 
 ## 最近確認した変更・利用者にできること
-- **Build 73 後の変更（公開配布版には未反映）**：閲覧履歴で非対応の AI 検索への切替を無効化。文字検索で 0 件になった場合は、最後の一致タグを削除した直後も、絞り込みを維持したまま「検索語を変更」できる。操作の折り返しと縦スクロールに対応。詳細ではタグ確定後も未保存の編集と検証エラーを保持し、再保存と移動・終了時の破棄確認に対応。
-  - Core.Tests Release 1,571 PASS、WinUI Portable x64 ビルド・537 項目の整合性・自己テスト・基本環境検証に成功。生成データ 2 件の WinUI 実機試験（tools/test_p3_native_containers.py --edit-recovery-only）19/19 PASS：61 文字拒否、再入力、再試行、編集継続、破棄、棚・確認済みの保持、履歴復帰、最後の一致タグ削除後の 0 件→条件解除を確認。通常データ・AI 推論は試験対象外。
-- **登録フォルダ・設定・各種ツールバーの狭幅レイアウト崩れ全面修正（`8d045a1`・Build 73）**:
-  - 折り返しパネル `FlowWrapPanel` を導入し、`FolderAIStatusBar`（右側「フォルダの設定」ペイン表示時に状態文が縦長に潰れる不具合）・フォルダ一覧/選択バー・検索フィルタバー・選択フロートバー・棚ツールバー・設定/AI検索ボタン群・ログツールバー・`TagSuggestionsView` の横方向はみ出し/圧迫を解消。
-  - `RenderFolderHub` 一覧行を幅 `680px` 未満で操作ボタン下段折り返しとし、状態バッジの `MaxWidth` を `140`→`260`（棚 `200`）へ拡大して件数省略（`93,325...`）を解消。`SettingsHubView`・`MainPage.AISettings`・`AIScopeEditor` の 4列/3列/2列カードや `*, Auto` 設定行、`SearchAIUnreadyBar`、`GettingStarted` も画面幅に応じて自動段組みへ対応。
-  - 検証: `Aredoko.Core.Tests -c Release` **1,565 PASS / 失敗 0**（日英 XAML 整合含む）、`Aredoko.WinUI` Portable (`frontend-product73`) 0 エラー、`Aredoko.exe --self-test` 終了コード `0`。
-- **「すべて」タブ統合表示＋全作成済み時スキップ表示解消（`3ce410c`・Build 72）**、**スキップ原因永続化・ログ管理・AI設定統合（`9014ef3`・Build 71）**。
+- **Waves 1–4（`7053cbc`）— 重大不具合・バックアップ/ログ安全化・AI検索基盤高速化**:
+  - 現行 WinUI の既定設定（`max_log_mb`）および AI 検索データ込み（`ai_skipped_items`）バックアップの失敗を修正し、無効ルート完全削除の残留も解消。
+  - ログ整理を Aredoko 所有セッション＋通常ログのみに限定（`shutil.rmtree` 廃止・reparse/ハードリンク保護）、バックアップ先とログフォルダの重複拒否、復元後のログ設定パス統一。
+  - AI 対象 `ZIP`（`archive`）保持、未承認タグ候補の除外適用、直接動画/音声の `tag` 絞り込み対応、読点タグ保全、一括棚編集時の詳細同期、`ArchiveReaderView` 端連打クラッシュ防止、履歴削除×関連語のデッドロック解消、インライン AI 設定の未保存確認、サムネイル再バインド残像解消、動的 JOIN 切替＋`ScoreSpool` `executemany`/逐次ストリーム化、Rust dotfile/`FILETIME`/Rayon 閾値改善。
+- **Wave 5.1–5.2（`67e61fe`・`c416368`）— I/O・JSON・SQLite・起動高速化＋Bootstrap/UI 整合**:
+  - 本/ZIP サムネイル重複オープン削減（ミス 6→1 回・RAM ヒット 3→0 回）、ライブバックアップ DB コピー（4→2 回）・`integrity_check`（7→2 回・停止中 3→0 回）削減、WinUI サムネイル先読み/可視 `inflight` 共有（実機スモークで HTTP 半減 6→3 回）、`ResultSession.RangeAsync` 1 パス JSON 解析化、AI 初期化エラー分類（日英対応）、音響類似順位の正常化。
+  - Rust 計算チャンク 2,048 拡大（3.36×）・履歴検索 `JOIN` 化（9.94×）・起動 `sync_index()` 最適化（6.46×）・閲覧履歴/読書位置保存で AI 検索が中断しない変更検知分離・Managed-Python 起動検証キャッシュ化。`Bootstrap.cs` 破損 artifact 単独隔離・`PythonSetup.cs` 直接バイト比較・`PerMonitorV2`/`longPathAware` マニフェスト、`mean-rrf` グループ切替整理と棚交差警告。
+- **Wave 6（`1504b88`）— 曖昧日本語ハイブリッド AI 検索・スコープ付きスキップ再試行・ワーカー再利用**:
+  - AI 検索へ関連語辞書（`TermRelations.expand()`）と名前/タグ/棚一致を RRF 統合し、`matched_modalities` 根拠と `expansions`・`hybrid_literal_total` を出力（合成評価セットで Recall@5 `37.5%→100%` (max) / `87.5%` (mean-rrf)）。
+  - スキップ再試行を `retry_skipped_reason` により AI スコープ内・成功時個別解除へ変更。`page_text` N+1 根拠クエリ解消・`WDTagger` 短命常駐化（60 秒アイドル解放）・`AIScopeEditor` 複数種別対応・`XamlReader` テンプレートキャッシュ化。
+- **検証済み**: Python 統合スイート（Wave 1–4: 407 PASS、Wave 5.1: 151+52 PASS、Wave 5.2: 164+25 PASS、Wave 6: 262 PASS、すべて失敗 0）、`Aredoko.Core.Tests -c Release` **1,605 PASS / 0 FAIL**、Rust `cargo test` **6/6 PASS**、`Bootstrap` `--self-test` / `BootstrapNativeCpu` / `PythonSetup --verify` PASS、`frontend-product74` 実機起動スモーク（生成 PNG 3 件・全 12 HTTP 200・終了コード 0）。
 
 ## 未受入・未検証
-- Build 73 の分離 `--startup-check`（ポート `8769` の既存ユーザープロセス保護のため未実行）および実機画面でのレイアウト目視確認。RTX 30 系・別 PC・英語切替・Sandbox（SAC 有効環境）・VC++ 未導入ゲスト。P6-3 `cp313-cu128` 供給元レビュー・`TRUSTED_CATALOGS` 登録。専用 OCR 保留。
+- Build 74 実機環境での手動操作・日本語ハイブリッド検索の実モデル/GPU 精度検証、RTX 30 系・別 PC・英語切替・Windows Sandbox（SAC 有効環境）・VC++ 未導入ゲスト。P6-3 `cp313-cu128` 供給元レビュー・`TRUSTED_CATALOGS` 登録。専用 OCR 保留。
 
 ## 次の1件（P6 / UI）
-- **`v0.1.5-alpha`（Build 73）の実環境でのレイアウト・動作確認と、P6-3 `cp313-cu128` 供給元レビュー・別 PC / RTX 30 系 / Windows Sandbox 検証の継続**。
+- **`v0.1.6-alpha`（Build 74）の実環境・実モデルでのハイブリッド検索／バックアップ復元動作確認と、P6-3 `cp313-cu128` 供給元レビュー・別 PC / Windows Sandbox 検証の継続**。
