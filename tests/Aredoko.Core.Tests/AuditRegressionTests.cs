@@ -128,5 +128,21 @@ static class AuditRegressionTests
         var unshelvedScope = JsonNode.Parse("""{"root_ids":null,"kind":"","shelf":""}""")!.AsObject();
         var unshelvedWarn = FolderScopeDescriber.DescribeShelfIntersection(shelves, [1], unshelvedScope);
         check(unshelvedWarn is not null && unshelvedWarn.Contains("0"), "DescribeShelfIntersection warns when AI scope is unshelved-only");
+
+        // Wave 6.1 U01: Protocol parses matched_modalities & hybrid_literal_total contract safely.
+        var hybridResp = Protocol.ParseSearch("""
+        {"total":3,"search_complete":true,"search_candidate_total":5,"indexed_total":2,"hybrid_literal_total":1,"score_kind":"reciprocal-rank","items":[{"id":1,"title":"博麗霊夢.jpg","kind":"image","tags":["巫女"],"shelf":"","favorite":false,"reviewed":false,"semantic_score":0.031,"literal_words":2,"literal_hits":2,"matched_modalities":["name_tag","related_term","visual","ignored_token"]}]}
+        """);
+        check(hybridResp.Total == 3 && hybridResp.IndexedTotal == 2 && hybridResp.HybridLiteralTotal == 1, "Protocol accepts valid hybrid_literal_total within candidate budget");
+        check(hybridResp.Items[0].MatchedModalities.SequenceEqual(["name_tag", "related_term", "visual"]), "Protocol filters and preserves matched_modalities tokens");
+        check(hybridResp.Items[0].AIEvidence.Contains("関連語") && hybridResp.Items[0].ModalitySummary.Contains("関連語"), "MediaRow surfaces related_term evidence cleanly");
+        bool badHybridRejected = false;
+        try { Protocol.ParseSearch("""{"total":4,"items":[],"search_complete":true,"search_candidate_total":5,"indexed_total":2,"hybrid_literal_total":1}"""); }
+        catch (InvalidDataException) { badHybridRejected = true; }
+        check(badHybridRejected, "Protocol rejects total exceeding indexed_total + hybrid_literal_total");
+        bool badOverflowHybridRejected = false;
+        try { Protocol.ParseSearch("""{"total":3,"items":[],"search_complete":true,"search_candidate_total":3,"indexed_total":2,"hybrid_literal_total":2}"""); }
+        catch (InvalidDataException) { badOverflowHybridRejected = true; }
+        check(badOverflowHybridRejected, "Protocol rejects indexed_total + hybrid_literal_total exceeding search_candidate_total");
     }
 }

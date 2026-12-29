@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
-from ai_ranking import POLICIES, RRF_K
+from ai_ranking import POLICIES, RRF_K, modality_span
 from ai_result_groups import boundary
 
 BATCH_SIZE = 256
@@ -47,6 +47,8 @@ class ScoreSpool:
             self._db.execute('PRAGMA temp_store=FILE')
             self._db.execute('PRAGMA threads=1')
             self._db.executescript('''
+                CREATE TABLE pending_literals(item_id INTEGER PRIMARY KEY, revision TEXT NOT NULL,
+                    direct_hits INTEGER NOT NULL, related_hits INTEGER NOT NULL);
                 CREATE TABLE candidates(item_id INTEGER PRIMARY KEY, literal_hits INTEGER NOT NULL,
                     literal_words INTEGER NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE scores(item_id INTEGER NOT NULL, mode TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -140,6 +142,17 @@ class ScoreSpool:
             self._db.executemany('INSERT INTO scores(item_id,mode,ordinal,value,exact) VALUES(?,?,?,?,?)', values)
         self._modes.update(modes)
 
+    def defer_literal(self, item_id, revision, direct_hits, related_hits):
+        # Compact disk buffer for matches seen before the first indexed item.
+        with self._operation():
+            self._db.execute('INSERT INTO pending_literals VALUES(?,?,?,?)',
+                             (item_id, revision, direct_hits, related_hits))
+
+    def pending_literals(self):
+        yield from self._records('SELECT item_id,revision,direct_hits,related_hits FROM pending_literals')
+        with self._operation():
+            self._db.execute('DELETE FROM pending_literals')
+
     def finalize(self, policy='max'):
         self._check()
         if policy not in POLICIES: raise ValueError('Unknown ranking policy')
@@ -147,7 +160,7 @@ class ScoreSpool:
         pools = list(self._records('SELECT mode,count(*),min(value),max(value) FROM scores GROUP BY mode ORDER BY mode'))
         # The per-item cap alone does not bound distinct global modality names.
         if len(pools) > MAX_MODES: raise ValueError('Too many global modalities')
-        spans = {mode: high / 2 - low / 2 for mode, _, low, high in pools}
+        spans = {mode: modality_span(mode, low, high) for mode, _, low, high in pools}
         largest = max(spans.values(), default=0.)
         informative = len(pools) > 1 and all(count > 1 for _, count, _, _ in pools) and largest > 0
         weights = {mode: spans[mode] / largest if informative else 1. for mode, *_ in pools}

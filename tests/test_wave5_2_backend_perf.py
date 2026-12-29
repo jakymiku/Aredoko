@@ -74,7 +74,7 @@ class SearchTests(unittest.TestCase):
                     patch.object(native_accel, 'score_f32_batch', wraps=native) as calls, \
                     patch.object(ScoreSpool, 'finalize', capture), \
                     patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as opens:
-                result = ai.search('boundary', source='text') if mode == 'text' else ai.similar(1)
+                result = ai.search('vector-only-probe', source='text') if mode == 'text' else ai.similar(1)
             self.assertEqual(result['indexed_total'], len(reference))
             self.assertEqual([(i,s.hex()) for i,s in ranked], [(i,s.hex()) for i,s in reference])
             sizes = [call.args[2] for call in calls.call_args_list]

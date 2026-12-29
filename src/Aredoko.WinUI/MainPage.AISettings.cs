@@ -683,8 +683,7 @@ public sealed partial class MainPage
         if(aiActionPending||disposed||dialogOpen||saving)return;
         try
         {
-            await api.PostAsync("api/library/ai/skipped/clear",string.IsNullOrEmpty(reasonCode)?new JsonObject():new JsonObject{["reason_code"]=reasonCode});
-            await StartScopedAIIndexAsync();
+            await StartScopedAIIndexAsync(retrySkippedReason:reasonCode);
             if(settingsHubOpen&&currentSettingsCategory is "all" or "ai")
             {
                 await RefreshInlineStatusAsync(force:true);

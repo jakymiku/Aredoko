@@ -159,27 +159,15 @@ public sealed partial class MainPage : Page
         "material" or "asset"=>AppText.L("🧩 素材","🧩 Asset"),
         _=>MediaKindFilter.DisplayName(row)
     };
+    private ItemsPanelTemplate? folderWrapPanelTemplate, folderStackPanelTemplate;
     private static void PopulateWrappedChips(StackPanel target,double maxRowWidth,IReadOnlyList<FrameworkElement> chips)
     {
         target.Children.Clear();
         if(chips.Count==0)return;
-        var chipRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
-        double rowWidth=0;
-        foreach(var chip in chips)
-        {
-            chip.Measure(new Windows.Foundation.Size(double.PositiveInfinity,double.PositiveInfinity));
-            var chipWidth=chip.DesiredSize.Width;
-            if(chipRow.Children.Count>0&&rowWidth+6+chipWidth>maxRowWidth)
-            {
-                target.Children.Add(chipRow);
-                chipRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
-                rowWidth=0;
-            }
-            if(chipRow.Children.Count>0)rowWidth+=6;
-            chipRow.Children.Add(chip);
-            rowWidth+=chipWidth;
-        }
-        if(chipRow.Children.Count>0)target.Children.Add(chipRow);
+        var wrap=new FlowWrapPanel{HorizontalSpacing=6,VerticalSpacing=6};
+        if(double.IsFinite(maxRowWidth)&&maxRowWidth>0)wrap.MaxWidth=maxRowWidth;
+        foreach(var chip in chips)wrap.Children.Add(chip);
+        target.Children.Add(wrap);
     }
     private Style? ThemeStyle(string key)=>(Resources.TryGetValue(key,out var local)?local:Application.Current.Resources.TryGetValue(key,out var app)?app:null) as Style;
     private static bool SameRoots(IReadOnlyList<int>? a,IReadOnlyList<int>? b)=>
@@ -3465,9 +3453,10 @@ public sealed partial class MainPage : Page
             }
             FolderList.Items.Clear();
             folderListCards.Clear();
-            FolderList.ItemsPanel=(ItemsPanelTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(folderTiles
-                ? "<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsWrapGrid Orientation=\"Horizontal\" CacheLength=\"3.0\"/></ItemsPanelTemplate>"
-                : "<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsStackPanel CacheLength=\"3.0\"/></ItemsPanelTemplate>");
+            var targetFolderPanel=folderTiles
+                ? (folderWrapPanelTemplate ??= (ItemsPanelTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsWrapGrid Orientation=\"Horizontal\" CacheLength=\"3.0\"/></ItemsPanelTemplate>"))
+                : (folderStackPanelTemplate ??= (ItemsPanelTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<ItemsPanelTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><ItemsStackPanel CacheLength=\"3.0\"/></ItemsPanelTemplate>"));
+            if(!ReferenceEquals(FolderList.ItemsPanel,targetFolderPanel))FolderList.ItemsPanel=targetFolderPanel;
             foreach(var row in visible)
             {
                 var card=new Grid {Padding=new Thickness(10),ColumnSpacing=12,RowSpacing=8};

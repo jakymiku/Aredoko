@@ -34,6 +34,13 @@ public sealed class AIScopeEditor : IDisposable
     private readonly TextBlock[] counts=Enumerable.Range(0,4).Select(_=>new TextBlock {TextWrapping=TextWrapping.Wrap}).ToArray();
     private readonly Dictionary<int,CheckBox> roots=new();
     private readonly string[] kinds=["","book","image","video","audio","archive","material","compressed"];
+    private static readonly string[] canonicalKinds=["book","image","video","audio","compressed","material"];
+    private static readonly string[] storageKinds=["book","image","video","audio","archive","material"];
+    private static readonly string[] canonicalQueryKinds=["book","image","video","audio","compressed","archive","material"];
+    private readonly Dictionary<string,CheckBox> multiKindBoxes=new();
+    private readonly FlowWrapPanel multiKindPanel=new(){HorizontalSpacing=10,VerticalSpacing=4,Visibility=Visibility.Collapsed};
+    private readonly CheckBox multiKindToggle=new(){Content=AppText.L("複数の種類を組み合わせる", "Combine multiple kinds")};
+    private bool syncingKindControls;
     private JsonObject? saved;
     private CancellationTokenSource? countCts;
     private bool initializationStarted,initializing=true,closed,counting,saving,confirmed,jobBusy;
@@ -98,8 +105,21 @@ public sealed class AIScopeEditor : IDisposable
             AutomationProperties.SetAutomationId(item,$"AIScopeShelfMode_{value}");shelfMode.Items.Add(item);
         }
         kind.SelectedIndex=0;bookPages.SelectedIndex=0;shelfMode.SelectedIndex=0;
+        AutomationProperties.SetAutomationId(multiKindToggle,"AIScopeMultiKindToggle");
+        for(int i=1;i<kinds.Length;i++)
+        {
+            var token=kinds[i];
+            var box=new CheckBox{Content=labels[i],MinWidth=0};
+            AutomationProperties.SetAutomationId(box,"AIScopeKindCheck_"+token);
+            box.Checked+=(_,_)=>OnMultiKindBoxChanged();
+            box.Unchecked+=(_,_)=>OnMultiKindBoxChanged();
+            multiKindBoxes[token]=box;
+            multiKindPanel.Children.Add(box);
+        }
+        multiKindToggle.Checked+=(_,_)=>OnMultiKindToggleChanged();
+        multiKindToggle.Unchecked+=(_,_)=>OnMultiKindToggleChanged();
         all.Checked+=(_,_)=>Changed();all.Unchecked+=(_,_)=>Changed();
-        kind.SelectionChanged+=(_,_)=>Changed();bookPages.SelectionChanged+=(_,_)=>BookPagesChanged();shelfMode.SelectionChanged+=(_,_)=>Changed();shelf.TextChanged+=(_,_)=>Changed();
+        kind.SelectionChanged+=(_,_)=>{if(!syncingKindControls)Changed();};bookPages.SelectionChanged+=(_,_)=>BookPagesChanged();shelfMode.SelectionChanged+=(_,_)=>Changed();shelf.TextChanged+=(_,_)=>Changed();
         // Bound the expanding settings extent even with hundreds of roots.
         var rootViewport=new ScrollViewer {Content=FormScrollContent.Wrap(rootList),MaxHeight=wrapInExpander?160:220,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
@@ -114,7 +134,7 @@ public sealed class AIScopeEditor : IDisposable
         panel.Children.Add(scopeNote);
         if(wrapInExpander)
         {
-            foreach(var element in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath,kind,bookPages,shelfMode,shelf})fields.Children.Add(element);
+            foreach(var element in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath,kind,multiKindToggle,multiKindPanel,bookPages,shelfMode,shelf})fields.Children.Add(element);
             panel.Children.Add(fields);
         }
         else
@@ -127,7 +147,7 @@ public sealed class AIScopeEditor : IDisposable
             var leftCol=new StackPanel {Spacing=8};
             foreach(var el in new UIElement[]{all,rootQuery,rootSummary,rootViewport,rootPager,rootPath})leftCol.Children.Add(el);
             var rightCol=new StackPanel {Spacing=10};
-            foreach(var el in new UIElement[]{kind,bookPages,shelfMode,shelf})rightCol.Children.Add(el);
+            foreach(var el in new UIElement[]{kind,multiKindToggle,multiKindPanel,bookPages,shelfMode,shelf})rightCol.Children.Add(el);
             Grid.SetColumn(leftCol,0);Grid.SetColumn(rightCol,1);
             twoCol.Children.Add(leftCol);twoCol.Children.Add(rightCol);
             bool? twoColStacked=null;
@@ -158,23 +178,66 @@ public sealed class AIScopeEditor : IDisposable
         Sync();
     }
     private static JsonObject Empty()=>new() {{"root_ids",new JsonArray()},{"kind",""},{"shelf",null},{"book_pages","cover_only"}};
+    private string SelectedKindValue()
+    {
+        if(multiKindToggle.IsChecked==true)
+        {
+            var chosen=multiKindBoxes.Where(kv=>kv.Value.IsChecked==true).Select(kv=>kv.Key).ToHashSet();
+            if(chosen.Count==0||canonicalKinds.All(chosen.Contains)||storageKinds.All(chosen.Contains))return "";
+            return string.Join(",",canonicalQueryKinds.Where(chosen.Contains));
+        }
+        return kind.SelectedItem is ComboBoxItem selected?selected.Tag as string??"":"";
+    }
+    private void OnMultiKindToggleChanged()
+    {
+        if(syncingKindControls||closed)return;
+        syncingKindControls=true;
+        var multi=multiKindToggle.IsChecked==true;
+        multiKindPanel.Visibility=multi?Visibility.Visible:Visibility.Collapsed;
+        kind.Visibility=multi?Visibility.Collapsed:Visibility.Visible;
+        if(multi)
+        {
+            var cur=kind.SelectedItem is ComboBoxItem sel?sel.Tag as string??"":"";
+            foreach(var kv in multiKindBoxes)kv.Value.IsChecked=cur.Length>0&&kv.Key==cur;
+        }
+        else
+        {
+            var active=multiKindBoxes.Where(kv=>kv.Value.IsChecked==true).Select(kv=>kv.Key).ToArray();
+            var idx=active.Length==1?Array.IndexOf(kinds,active[0]):0;
+            kind.SelectedIndex=Math.Max(0,idx);
+        }
+        syncingKindControls=false;
+        if(!initializing)Changed();
+    }
+    private void OnMultiKindBoxChanged()
+    {
+        if(syncingKindControls||initializing||closed)return;
+        Changed();
+    }
     private JsonObject Draft()
     {
         var ids=new JsonArray();foreach(var id in picker.Selected)ids.Add((JsonNode?)JsonValue.Create(id));
-        return new JsonObject {{"root_ids",all.IsChecked==true?null:ids},{"kind",kind.SelectedItem is ComboBoxItem selected?selected.Tag as string??"":""},
+        return new JsonObject {{"root_ids",all.IsChecked==true?null:ids},{"kind",SelectedKindValue()},
             {"shelf",shelfMode.SelectedIndex==0?null:shelfMode.SelectedIndex==2?"":shelf.Text},
             {"book_pages",bookPages.SelectedItem is ComboBoxItem bp?bp.Tag as string??"cover_only":"cover_only"}};
     }
     private void Restore(JsonObject value)
     {
-        initializing=true;
+        initializing=true;syncingKindControls=true;
         all.IsChecked=value["root_ids"] is null;
         var chosen=value["root_ids"] is JsonArray ids?ids.Select(n=>n!.GetValue<int>()).ToHashSet():[];
         picker.Restore(chosen);rootQuery.Text="";rootPath.Visibility=Visibility.Collapsed;RenderRoots();
-        kind.SelectedIndex=Math.Max(0,Array.IndexOf(kinds,value["kind"]?.GetValue<string>()??""));
+        var rawKind=value["kind"]?.GetValue<string>()??"";
+        var tokens=rawKind.Length==0?[]:rawKind.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+        var isMulti=tokens.Length>1;
+        multiKindToggle.IsChecked=isMulti;
+        multiKindPanel.Visibility=isMulti?Visibility.Visible:Visibility.Collapsed;
+        kind.Visibility=isMulti?Visibility.Collapsed:Visibility.Visible;
+        foreach(var kv in multiKindBoxes)kv.Value.IsChecked=tokens.Contains(kv.Key);
+        kind.SelectedIndex=isMulti?0:Math.Max(0,Array.IndexOf(kinds,rawKind));
         bookPages.SelectedIndex=value["book_pages"]?.GetValue<string>()=="all_pages"?1:0;
         var name=value["shelf"]?.GetValue<string>();shelfMode.SelectedIndex=name is null?0:name.Length==0?2:1;shelf.Text=name??"";
-        initializing=false;Changed();
+        syncingKindControls=false;initializing=false;Changed();
     }
     private async Task InitializeAsync()
     {
@@ -249,7 +312,8 @@ public sealed class AIScopeEditor : IDisposable
     private void Sync()
     {
         if(closed)return;
-        all.IsEnabled=kind.IsEnabled=bookPages.IsEnabled=shelfMode.IsEnabled=!initializing&&!saving;
+        all.IsEnabled=kind.IsEnabled=multiKindToggle.IsEnabled=bookPages.IsEnabled=shelfMode.IsEnabled=!initializing&&!saving;
+        foreach(var box in multiKindBoxes.Values)box.IsEnabled=!initializing&&!saving;
         foreach(var pair in roots)pair.Value.IsEnabled=!initializing&&!saving&&all.IsChecked!=true&&(picker.SelectionCount<RootPicker.SelectionLimit||picker.IsSelected(pair.Key));
         rootQuery.IsEnabled=!initializing&&!saving;
         rootPrevious.IsEnabled=!initializing&&!saving&&picker.Page>0;

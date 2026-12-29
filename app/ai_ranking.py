@@ -4,6 +4,12 @@ import math
 POLICIES=('max','mean-rrf')
 RRF_K=60
 
+def modality_span(mode,low,high):
+    # Literal scores omit misses. Their known zero baseline keeps equally
+    # strong matches informative even when all positive scores are tied.
+    if mode=='literal':low=min(0.,low)
+    return high/2-low/2
+
 def fuse_modalities(scores,policy='max'):
     if policy not in POLICIES:raise ValueError('Unknown ranking policy')
     if not scores:return []
@@ -16,7 +22,7 @@ def fuse_modalities(scores,policy='max'):
         pools={mode:[modes[mode] for modes in scores.values() if mode in modes] for mode in modalities}
         # Half the cosine span avoids overflow for finite extreme inputs; the
         # common factor cancels. No fitted threshold or model-specific scale.
-        spans={mode:max(values)/2-min(values)/2 for mode,values in pools.items()}
+        spans={mode:modality_span(mode,min(values),max(values)) for mode,values in pools.items()}
         largest=max(spans.values())
         informative=(len(modalities)>1 and all(len(values)>1 for values in pools.values()) and largest>0)
         weights={mode:spans[mode]/largest if informative else 1.0 for mode in modalities}

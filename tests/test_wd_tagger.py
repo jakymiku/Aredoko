@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
+import stat
 import subprocess
 import sys
 import tempfile
@@ -98,7 +99,7 @@ class WDTests(unittest.TestCase):
         with patch('wd_tagger.subprocess.Popen',side_effect=AssertionError('must not launch')):
             with self.assertRaises(AIUnavailable):self.adapter.suggest(self.source,lambda:False)
         self.assertFalse(create_tagger(repo=self.repo).status()['available'])
-        with patch.object(Path,'is_symlink',return_value=True):
+        with patch.object(Path,'stat',return_value=SimpleNamespace(st_mode=stat.S_IFLNK)):
             with self.assertRaises(ValueError):self.profile.directory(self.repo)
 
     def test_sealed_runtime_owns_onnx_version_without_legacy_model_marker(self):

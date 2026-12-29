@@ -1,4 +1,4 @@
-"""One bounded offline CPU classification request; no persistent model process."""
+"""Bounded offline CPU requests, one verified session per WDTagger worker."""
 import argparse
 from array import array
 import base64
@@ -254,6 +254,13 @@ def infer(session, data, profile):
     return scores[0].tolist()
 
 
+def _decode_request(line):
+    if len(line)>MAX_REQUEST or not line.endswith(b'\n'):raise ValueError('Request limit')
+    request=json.loads(line)
+    if type(request) is not dict or set(request)!={'image'}:raise ValueError('Invalid request')
+    return base64.b64decode(request['image'],validate=True)
+
+
 def main():
     if hasattr(sys.stdin, 'reconfigure'): sys.stdin.reconfigure(encoding='utf-8')
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
@@ -270,10 +277,8 @@ def main():
     session=None
     try:
         line=sys.stdin.buffer.readline(MAX_REQUEST+1)
-        if not line or len(line)>MAX_REQUEST:raise ValueError('Request limit')
-        request=json.loads(line)
-        if type(request) is not dict or set(request)!={'image'}:raise ValueError('Invalid request')
-        data=base64.b64decode(request['image'],validate=True)
+        if not line:return
+        data=_decode_request(line)
         profile=WDProfile.from_dict(json.loads(args.profile_json))
         repo=Path(__file__).resolve().parents[1]
         directory=profile.verify(repo,hashes=True,models_root=args.models_root)
@@ -304,12 +309,17 @@ def main():
             options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
             # CPU-only first slice: no CUDA DLL installation, driver or GPU fallback.
             session=ort.InferenceSession(str(directory/'model.onnx'),sess_options=options,providers=['CPUExecutionProvider'])
-        result={'key':profile.key,'scores':infer(session,data,profile)}
+        # WDTagger owns the idle timer so expiry cannot race the next write.
+        while True:
+            result={'key':profile.key,'scores':infer(session,data,profile)}
+            print(json.dumps(result,allow_nan=False,separators=(',',':')),flush=True)
+            line=sys.stdin.buffer.readline(MAX_REQUEST+1)
+            if not line:break
+            data=_decode_request(line)
     except Exception as error:
-        result={'error':type(error).__name__}
+        print(json.dumps({'error':type(error).__name__}),flush=True)
     finally:
         if hasattr(session,'close'):session.close()
-    print(json.dumps(result,allow_nan=False,separators=(',',':')),flush=True)
 
 
 if __name__=='__main__':main()

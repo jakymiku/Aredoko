@@ -652,7 +652,7 @@ public sealed partial class MainPage
         finally{if(reqId==folderAiLatestRequestId)pollingFolderAi=false;}
     }
 
-    private async Task StartScopedAIIndexAsync()
+    private async Task StartScopedAIIndexAsync(string? retrySkippedReason=null)
     {
         if(aiActionPending||disposed||dialogOpen||saving)return;
         aiActionPending=true;
@@ -666,7 +666,9 @@ public sealed partial class MainPage
                 Notice(AppText.L("AI検索の対象範囲を確認してください","Check AI search scope"),aiScopeError,InfoBarSeverity.Warning);
                 return;
             }
-            var started=await api.PostAsync("api/library/ai/index",AIScopeRequests.Scoped(aiScope));
+            var body=AIScopeRequests.Scoped(aiScope);
+            if(retrySkippedReason is not null)body["retry_skipped_reason"]=retrySkippedReason;
+            var started=await api.PostAsync("api/library/ai/index",body);
             ++aiSnapshotGeneration;
             folderAiLoadLifetime?.Cancel();
             folderAiLoadLifetime?.Dispose();

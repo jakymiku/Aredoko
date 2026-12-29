@@ -61,6 +61,15 @@ def revision(row):
     return hashlib.sha256(json.dumps(fields,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
 
+MEDIA_LABELS={'book':'本','image':'画像','video':'動画','audio':'音楽','archive':'ZIP','material':'素材'}
+
+def _document(row,shelves):
+    names=[shelves[i] for i in row.get('shelf_ids',()) if i in shelves]
+    shelf='、'.join(names) or row.get('shelf') or ''
+    return '\n'.join((row['title'],MEDIA_LABELS.get(row['kind'],row['kind']),shelf,
+                      row['relative_path'],'、'.join(row['tags'])))[:4096]
+
+
 def _utc_now_iso():
     return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
@@ -231,7 +240,7 @@ class VectorStore:
         return out
     def put(self,item_id,rev,vectors,video_frames=None,*,source_contract=None):
         self.put_many([(item_id,rev,vectors,video_frames,source_contract)])
-    def put_many(self,records):
+    def put_many(self,records,*,completed_ids=()):
         if not records:return
         prepared=[]
         for item_id,rev,vectors,video_frames,source_contract in records:
@@ -255,7 +264,9 @@ class VectorStore:
         vector_rows=[(item_id,rev,mode,data) for item_id,rev,packed,_,_ in prepared for mode,data in packed.items()]
         frame_rows=[row for _,_,_,frames,_ in prepared for row in frames]
         contract_rows=[(item_id,rev,contract) for item_id,rev,_,_,contract in prepared if contract is not None]
-        clear_skip_ids=[item_id for item_id,_,_,_,contract in prepared if contract is not None]
+        # A text-only fallback for a failed visual must retain its skip.
+        clear_skip_ids=[item_id for item_id,_,_,_,contract in prepared
+                        if contract is not None or item_id in completed_ids]
         with self.connect() as db:
             db.execute('DELETE FROM ai_vectors WHERE item_id IN ('+marks+')',ids)
             db.execute('DELETE FROM ai_video_frames WHERE item_id IN ('+marks+')',ids)
@@ -295,8 +306,11 @@ class VectorStore:
                 cur=db.execute('DELETE FROM ai_skipped_items WHERE '+' AND '.join(all_clauses),[*params,*batch])
                 total_deleted+=cur.rowcount or 0
         return total_deleted
-    def skipped_ids_for_rows(self,rows,scope_kind='item'):
-        if not rows:return set()
+    def skipped_ids_for_rows(self,rows,scope_kind='item',retry_reason=None):
+        if not rows or retry_reason=='':return set()
+        # Busy timeouts are transient on normal builds. An explicit retry
+        # selects only the requested reason, including for book pages.
+        retry_code='busy_timeout' if retry_reason is None else retry_reason
         expected={row['id']:revision(row) for row in rows}
         ids=list(expected)
         out=set()
@@ -307,7 +321,7 @@ class VectorStore:
                     "SELECT item_id,revision,reason_code FROM ai_skipped_items WHERE scope_kind=? AND item_id IN ("
                     +','.join('?' for _ in batch)+')',[scope_kind,*batch]).fetchall()
                 for iid,rev,rc in rows_db:
-                    if expected.get(iid)==rev and rc!='busy_timeout':
+                    if expected.get(iid)==rev and rc!=retry_code:
                         out.add(iid)
         return out
     def cover(self,row):
@@ -969,14 +983,26 @@ class AISearch:
         return {'total':sum(by_reason.values()),'filtered_total':len(matched),
                 'by_reason':by_reason,'items':matched[offset:offset+limit]}
 
-    def clear_skipped(self,*,reason=''):
+    def clear_skipped(self,*,reason='',scope_kind=None,scope=None):
+        if scope_kind not in (None,'item','book_pages'):
+            raise ValueError('Invalid skip scope kind')
         if type(reason) is not str or len(reason)>64:
             raise ValueError('Invalid skip reason filter')
         with self.guard:
             if self._closed:raise AIUnavailable('AI is closing')
             if self.worker and self.worker.is_alive():
                 raise AIBusy('AI索引を作成中です。')
-            cleared=self.store.clear_skips(reason_code=reason or None)
+            with self.catalog._guard if scope is not None else nullcontext():
+                ids=None
+                if scope is not None:
+                    # Apply current exclusions and both shelf filters to skipped IDs only.
+                    scope=self._scope(scope)
+                    ids=[]
+                    with self.store.connect() as db:
+                        cursor=db.execute('SELECT DISTINCT item_id FROM ai_skipped_items')
+                        while batch:=cursor.fetchmany(ROW_BATCH_SIZE):
+                            ids.extend(self._current_rows([r[0] for r in batch],scope))
+                cleared=self.store.clear_skips(ids,scope_kind=scope_kind,reason_code=reason)
         return {'cleared':cleared}
 
     def status(self):
@@ -1002,11 +1028,13 @@ class AISearch:
                 'telemetry':getattr(self.encoder,'telemetry',{}) if resident else {},
                 'resource_policy':self.resource_policy(),
                 'runtime_verification':runtime_verification_status(getattr(self.encoder,'python',None)) if available else {'state':'idle','files_done':0,'files_total':0,'bytes_done':0,'bytes_total':0,'elapsed_seconds':0.0,'slow':False,'error':''}}
-    def start(self,limit=MAX_ITEMS,scope=None):
-        status,_=self.start_owned(limit=limit,scope=scope)
+    def start(self,limit=MAX_ITEMS,scope=None,retry_skipped_reason=None):
+        status,_=self.start_owned(limit=limit,scope=scope,retry_skipped_reason=retry_skipped_reason)
         return status
 
-    def start_owned(self,limit=MAX_ITEMS,scope=None):
+    def start_owned(self,limit=MAX_ITEMS,scope=None,retry_skipped_reason=None):
+        if retry_skipped_reason is not None and (type(retry_skipped_reason) is not str or len(retry_skipped_reason)>64):
+            raise ValueError('Invalid retry reason')
         if type(limit) is not int or not 1<=limit<=MAX_ITEMS: raise ValueError('Invalid index limit')
         scope=self._scope(scope)
         if not self.encoder.available: raise AIUnavailable('AI環境が未導入です。setup-ai.ps1を実行してください。')
@@ -1022,11 +1050,13 @@ class AISearch:
             scope=self._scope(scope)
             self.cancel.clear()
             self.store.save_state({'state':'running','processed':0,'total':total,'indexed':0,'skipped':0,'reused':0,'error':'','scope':scope})
-            worker=threading.Thread(target=self._build,args=(None,scope),kwargs={'upper_id':upper_id,'limit':total},daemon=True)
+            options={'upper_id':upper_id,'limit':total}
+            if retry_skipped_reason is not None:options['retry_skipped_reason']=retry_skipped_reason
+            worker=threading.Thread(target=self._build,args=(None,scope),kwargs=options,daemon=True)
             self.worker=worker
             worker.start()
             return self.status(),worker
-    def _build(self,ids,scope=None,initial_state=None,*,upper_id=0,limit=0):
+    def _build(self,ids,scope=None,initial_state=None,*,upper_id=0,limit=0,retry_skipped_reason=None):
         total_hint=len(ids) if ids is not None else (initial_state['total'] if initial_state is not None else limit)
         state=dict(initial_state) if initial_state is not None else {'state':'running','processed':0,'total':total_hint,'indexed':0,'skipped':0,'reused':0,'error':'','scope':scope}
         continuing=state.get('job')==CONTINUATION_JOB
@@ -1051,6 +1081,7 @@ class AISearch:
                 use_prepared_rgb=bool(getattr(self.encoder,'supports_prepared_rgb',False))
                 use_fast_cover=getattr(self.previews.read_cover,'__func__',None) is PreviewReader.read_cover
                 root_cache={}
+                shelves=None
                 for chunk_idx,batch in batch_iter:
                     if self.cancel.is_set():break
                     if continuing:
@@ -1060,22 +1091,21 @@ class AISearch:
                             else:
                                 self.continuation.check(state,batch)
                     rows=self._current_rows(batch,scope)
+                    present_rows=[rows[i] for i in batch if i in rows]
+                    if shelves is None and any(r.get('shelf_ids') for r in present_rows):
+                        with self.catalog.connect() as db:
+                            shelves=dict(db.execute('SELECT id,name FROM shelves'))
+                    known_item_skips=self.store.skipped_ids_for_rows(present_rows,'item',retry_skipped_reason) if not continuing else set()
+                    known_book_skips=self.store.skipped_ids_for_rows(present_rows,'book_pages',retry_skipped_reason) if want_all_pages and not continuing else set()
                     pending=self.pending_tags.snapshots(list(rows))
                     if hasattr(self.encoder,'encode_batch') and not self._index_pause_ms:
-                        present_rows=[]
-                        for item_id in batch:
-                            row=rows.get(item_id)
-                            if row is None:
-                                state['skipped']+=1
-                                state['processed']+=1
-                            else:
-                                present_rows.append(row)
+                        missing=len(batch)-len(present_rows)
+                        state['skipped']+=missing
+                        state['processed']+=missing
                         if not present_rows:
                             save_progress()
                             continue
                         fresh_set=self.store.fresh_ids(present_rows)
-                        known_item_skips=self.store.skipped_ids_for_rows(present_rows,'item') if not continuing else set()
-                        known_book_skips=self.store.skipped_ids_for_rows(present_rows,'book_pages') if (want_all_pages and not continuing) else set()
                         ready_rows=[
                             r for r in present_rows
                             if r['id'] in fresh_set
@@ -1222,7 +1252,7 @@ class AISearch:
                                 need_text_rows=[r for r in unfresh_rows if r['id'] not in saved_texts]
                                 text_vecs=dict(saved_texts)
                                 if need_text_rows:
-                                    doc_inputs=[(r['title']+'\n'+r['relative_path']+'\n'+'、'.join(r['tags']))[:4096] for r in need_text_rows]
+                                    doc_inputs=[_document(r,shelves or {}) for r in need_text_rows]
                                     encoded_texts=self.encoder.encode_batch('document',doc_inputs,mode=mode)
                                     for r,vec in zip(need_text_rows,encoded_texts):
                                         text_vecs[r['id']]=vec
@@ -1309,7 +1339,7 @@ class AISearch:
                                         if iid not in contract_skipped_ids:
                                             committed_ids.add(iid)
                                     if to_commit:
-                                        self.store.put_many(to_commit)
+                                        self.store.put_many(to_commit,completed_ids=committed_ids)
                                     if skip_records:
                                         self.store.record_skips(skip_records)
                             else:
@@ -1387,9 +1417,7 @@ class AISearch:
                             cur_sub_rows=next_sub_rows
                             cur_prefetch=next_prefetch
                         continue
-                    fresh_set=self.store.fresh_ids(list(rows.values()))
-                    known_item_skips=self.store.skipped_ids_for_rows(list(rows.values()),'item') if not continuing else set()
-                    known_book_skips=self.store.skipped_ids_for_rows(list(rows.values()),'book_pages') if (want_all_pages and not continuing) else set()
+                    fresh_set=self.store.fresh_ids(present_rows)
                     for item_id in batch:
                         if self.cancel.is_set():break
                         did_infer=False
@@ -1407,9 +1435,8 @@ class AISearch:
                                         self.store.save_state({**saved(),'state':'cancelling' if self.cancel.is_set() else 'running'})
                                 continue
                             if item_id not in fresh_set and item_id not in known_item_skips:
-                                text=row['title']+'\n'+row['relative_path']+'\n'+'、'.join(row['tags'])
                                 saved_text=self.store.text(row)
-                                vectors={'text':saved_text if saved_text is not None else self.encoder.encode('document',text[:4096])}
+                                vectors={'text':saved_text if saved_text is not None else self.encoder.encode('document',_document(row,shelves or {}))}
                                 did_infer=True
                                 video_frames=[];item_skip_reason=None
                                 if 'cover' in self.profile.modalities and row['kind'] in ('image','book','archive'):
@@ -1435,7 +1462,7 @@ class AISearch:
                                         item_skip_reason=classify_skip_reason(ex,'video')
                                 # A cancelled multi-frame pass must not mark a partial video
                                 # as fresh or replace its previous complete revision.
-                                if row['kind']=='video' and self.cancel.is_set():
+                                if self.cancel.is_set() and (row['kind']=='video' or retry_skipped_reason is not None):
                                     state['processed']+=1
                                     break
                                 # Recheck presence, exclusions and revision before publishing.
@@ -1457,7 +1484,8 @@ class AISearch:
                                             if saved_text is None:
                                                 self.store.put(item_id,rev,vectors,video_frames,source_contract=None)
                                         else:
-                                            self.store.put(item_id,rev,vectors,video_frames,source_contract=expected if visual_ready else None);state['indexed']+=1
+                                            self.store.put_many([(item_id,rev,vectors,video_frames,expected)],completed_ids=(item_id,))
+                                            state['indexed']+=1
                             else:state['indexed']+=1
                         if row is not None and not self.cancel.is_set():
                             tag_ready,tag_inferred=self.pending_tags.build(row,pending.get(item_id),scope,self.cancel.is_set)
@@ -1571,12 +1599,36 @@ class AISearch:
         if not self.inference.acquire(blocking=False): raise AIBusy('AI索引を作成中です。完了後に検索してください。')
         try:
             with self._search_workspace(scope,cancelled) as (spool,check):
-                candidate_total=indexed_total=0
+                candidate_total=indexed_total=hybrid_literal_total=0
                 words=list(dict.fromkeys(normalize(query).split()))
+                alternatives=[]
+                expansions=[]
+                if source in ('all','text') and hasattr(self.catalog,'terms'):
+                    with self.catalog.connect() as db:
+                        alternatives,expansions=self.catalog.terms.expand(words,db)
+                related=[(options[0],options[1:]) for options in alternatives if len(options)>1]
                 allowed=('image','book','archive','video') if source=='cover' else None
                 include_pages=scope is None or scope.get('book_pages')!='cover_only'
                 batches=self._search_batches(kind,view,scope,check,allowed)
                 def encode_query():return normalized(self.encoder.encode('query',query),self.profile.dimension)
+
+                def add_match(item,rev,modes,direct_hits,related_hits,content):
+                    hits=direct_hits+related_hits
+                    matched=[]
+                    if source in ('all','text') and hits:
+                        modes['literal']=min(1.0,(direct_hits+0.85*related_hits)/len(words))
+                        if direct_hits:matched.append('name_tag')
+                        if related_hits:matched.append('related_term')
+                    # Page/frame and audio matches share the cover/text slots.
+                    if 'text' in modes and 'audio_match_ms' not in content:matched.append('text_meaning')
+                    if 'cover' in modes and 'ai_page_match' not in content and 'video_match_ms' not in content:matched.append('visual')
+                    if 'ai_page_match' in content:matched.append('page')
+                    if 'video_match_ms' in content:matched.append('video')
+                    if 'audio_match_ms' in content:matched.append('audio')
+                    payload={'revision':rev,'literal_hits':hits,'literal_words':len(words),
+                             'matched_modalities':matched,**content}
+                    spool.add(item,modes,literal_hits=hits,literal_words=len(words),payload=payload)
+
                 for rows,revisions,query_vector,vectors,_ in self.store.scoring_batches(batches,encode_query,source,check):
                     candidate_total+=len(rows)
                     page_scores=self.pages.rank(rows,query_vector,check=check) if (source in ('all','cover') and include_pages) else {}
@@ -1587,19 +1639,33 @@ class AISearch:
                         if aid not in audio_scores or ascore>audio_scores[aid][0]:
                             audio_scores[aid]=(ascore,aevid)
                     scores,video_hits,page_hits,audio_hits=self.store.scores_with_content(rows,query_vector,source,page_scores,audio_scores=audio_scores,revisions=revisions,vector_scores=vectors)
+                    if source=='all' and scores and not indexed_total:
+                        for item,rev,direct,related_count in spool.pending_literals():
+                            add_match(item,rev,{},direct,related_count,{})
+                            hybrid_literal_total+=1
+                    indexed_total+=len(scores)
                     for row in rows:
                         item=row['id']
-                        if item not in scores:continue
-                        hay=normalize(row['title'])+'\x1f'+normalize_tags(row['tags'])
-                        hits=sum(word in hay for word in words)
-                        payload={'revision':revisions[item],'literal_hits':hits,'literal_words':len(words)}
-                        if item in video_hits:payload['video_match_ms']=video_hits[item]
-                        if item in page_hits:payload['ai_page_match']=page_hits[item]
+                        modes=scores.get(item)
+                        if modes is None and source!='all':continue
+                        hay=normalize(row['title'])+'\x1f'+normalize_tags(row['tags'])+'\x1f'+normalize(row.get('shelf') or '')
+                        direct_hits=sum(word in hay for word in words)
+                        related_hits=sum(word not in hay and any(option in hay for option in options)
+                                         for word,options in related) if related else 0
+                        if modes is None:
+                            if not (direct_hits or related_hits):continue
+                            if not indexed_total:
+                                spool.defer_literal(item,revisions[item],direct_hits,related_hits)
+                                continue
+                            hybrid_literal_total+=1
+                            modes={}
+                        content={}
+                        if item in video_hits:content['video_match_ms']=video_hits[item]
+                        if item in page_hits:content['ai_page_match']=page_hits[item]
                         if item in audio_hits:
-                            payload['audio_match_ms']=audio_hits[item]['start_ms']
-                            payload['audio_match_snippet']=audio_hits[item]['snippet']
-                        spool.add(item,scores[item],literal_hits=hits,literal_words=len(words),payload=payload)
-                    indexed_total+=len(scores)
+                            content['audio_match_ms']=audio_hits[item]['start_ms']
+                            content['audio_match_snippet']=audio_hits[item]['snippet']
+                        add_match(item,revisions[item],modes,direct_hits,related_hits,content)
                     check()
                 spool.finalize(selected_policy)
                 def build_page(selected):
@@ -1612,7 +1678,7 @@ class AISearch:
                             payload=evidence[item]
                             entry={**current[item],'literal_hits':payload['literal_hits'],'literal_words':payload['literal_words'],
                                    'semantic_score':round(score,6),'similarity_group':'leading' if cut is None or score>=cut else 'other'}
-                            for key in ('video_match_ms','ai_page_match','audio_match_ms','audio_match_snippet'):
+                            for key in ('matched_modalities','video_match_ms','ai_page_match','audio_match_ms','audio_match_snippet'):
                                 if key in payload:entry[key]=payload[key]
                             items.append(entry)
                     if candidate_total == 0:
@@ -1628,6 +1694,8 @@ class AISearch:
                             'score_kind':'reciprocal-rank' if selected_policy=='mean-rrf' else 'cosine',
                             'scope':scope,'literal_only':literal_only,'result_group':result_group,
                             'search_status':search_status,
+                            **({'expansions':expansions} if expansions else {}),
+                            **({'hybrid_literal_total':hybrid_literal_total} if hybrid_literal_total else {}),
                             'search_complete':True,'search_candidate_total':candidate_total,'indexed_total':indexed_total}
                 if result_sink is None:
                     return build_page(spool.page(page,limit,literal_only=literal_only,group_threshold=group_threshold,result_group=result_group))

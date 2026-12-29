@@ -62,7 +62,7 @@ class AISearchTests(unittest.TestCase):
     def test_resumed_build_reuses_saved_revisions(self):
         self.build();count=self.encoder.calls.count('document')
         self.build();self.assertEqual(self.encoder.calls.count('document'),count)
-        self.catalog.update([self.rain['id']],{'tags':['雨と霧']})
+        self.catalog.update([self.rain['id']],{'tags':['霧の朝']})
         self.assertEqual(self.ai.search('雨')['total'],1)
         self.build();self.assertEqual(self.encoder.calls.count('document'),count+1)
     def test_current_excludes_and_missing_never_rank(self):

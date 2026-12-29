@@ -1,12 +1,10 @@
 """Explicit latest-batch pending-label search. Never modifies confirmed tags."""
 import json
 from shelves import shelf_clause
-from library_index import TYPES
+from previews import PreviewBusyError, PreviewUnavailable, ReaderChanged
 from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
 from production import _exclude_matcher
 from search_terms import normalize, split_terms
-from tag_suggestions import SuggestionConflict
-from ai_search import AIBusy
 
 
 def validate_candidate_search(query='', kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None):
@@ -30,25 +28,28 @@ def validate_candidate_search(query='', kind='', view='all', page=0, root_ids=No
     return terms
 
 
-def search_candidates(service, query='', kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None):
+def search_candidates(service, query='', kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None,
+                      *, result_sink=None, cancelled=None):
     terms=validate_candidate_search(query,kind,view,page,root_ids,shelf,model,shelf_ids,tag)
     catalog=service.catalog
     # Snapshot the DB scope and bounded page source checks against root edits.
     # No model is called; only these <=60 sources are checked for freshness.
-    with catalog._guard:
-        with catalog.connect() as db:
+    with catalog.connect() as db:
+        if cancelled is not None:
+            db.set_progress_handler(lambda: int(cancelled()), 1000)
+        with catalog._guard:
             db.create_function('candidate_normalize',1,normalize,deterministic=True)
             where=["l.status='present'",'l.root_id IN (SELECT id FROM library_roots WHERE enabled=1)',
                    'b.id=(SELECT max(latest.id) FROM tag_proposal_batches latest WHERE latest.item_id=i.id)',
                    "EXISTS(SELECT 1 FROM tag_proposals p WHERE p.batch_id=b.id AND p.state='pending')"]
             values=[]
-            rules={r['id']:tuple(json.loads(r['excludes_json'])) for r in db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1')}
+            rules=dict(db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1'))
             if root_ids is not None:
                 if any(rid not in rules for rid in root_ids):raise ValueError('Unknown registered root')
                 placeholders=','.join('?' for _ in root_ids)
                 where.append(f'l.root_id IN ({placeholders})');values.extend(root_ids)
             relevant_ids=rules.keys() if root_ids is None else root_ids
-            matchers={rid:_exclude_matcher(rules[rid]) for rid in relevant_ids}
+            matchers={rid:_exclude_matcher(json.loads(rules[rid])) for rid in relevant_ids if rules[rid]!='[]'}
             excluded_roots=[rid for rid,matcher in matchers.items() if matcher is not None]
             if excluded_roots:
                 db.create_function('aredoko_location_visible',2,lambda root,path:int(root in rules and (matchers.get(root) is None or not matchers[root](path))),deterministic=True)
@@ -70,20 +71,56 @@ def search_candidates(service, query='', kind='', view='all', page=0, root_ids=N
                 values.append(term)
             clause=catalog.JOIN+' JOIN tag_proposal_batches b ON b.item_id=i.id WHERE '+' AND '.join(where)
             total=db.execute('SELECT count(*)'+clause,values).fetchone()[0]
-            rows=db.execute('SELECT '+catalog.FIELDS+',b.id AS batch_id,b.source_revision,b.producer_json,b.evidence_json'+clause+' ORDER BY i.id LIMIT 60 OFFSET ?',values+[page*60]).fetchall()
-            items=[]
-            for raw in rows:
-                row=dict(raw)
-                batch_id=row.pop('batch_id');revision=row.pop('source_revision')
-                producer=json.loads(row.pop('producer_json'));evidence=json.loads(row.pop('evidence_json'))
-                tags=[p[0] for p in db.execute("SELECT tag FROM tag_proposals WHERE batch_id=? AND state='pending' ORDER BY id",(batch_id,))]
-                tags=[tag for tag in tags if not terms or any(term in normalize(tag) for term in terms)]
-                item=catalog.item(row)
-                try:state='current' if service._source(item['id'])['revision']==revision else 'stale'
-                except SuggestionConflict:state='stale'
-                except AIBusy:state='unverified'
-                except (KeyError,OSError):state='unavailable'
-                item['proposal_match']={'batch_id':batch_id,'source_revision':revision,'source_state':state,
-                                        'state':'pending','tags':tags,'producer':producer,'evidence':evidence}
-                items.append(item)
-    return {'total':total,'page':page,'limit':60,'search_mode':'pending-proposals','items':items}
+            select=('SELECT '+catalog.FIELDS+',b.id AS batch_id,b.source_revision,b.producer_json,b.evidence_json'
+                    +clause+' ORDER BY i.id')
+
+            def render(rows,number):
+                tags_by_batch={r['batch_id']:[] for r in rows}
+                if rows:
+                    marks=','.join('?' for _ in rows)
+                    for batch_id,label in db.execute(
+                            f"SELECT batch_id,tag FROM tag_proposals WHERE batch_id IN ({marks}) AND state='pending' ORDER BY batch_id,id",
+                            list(tags_by_batch)):
+                        if not terms or any(term in normalize(label) for term in terms):
+                            tags_by_batch[batch_id].append(label)
+                    # As in PageIndex.states, fetch locations once and verify each
+                    # handle independently, even when one source is stale or busy.
+                    locations={r['item_id']:r for r in db.execute(
+                        'SELECT m.item_id,l.*,r.path,r.excludes_json FROM item_locations m '
+                        'JOIN library_locations l ON l.id=m.location_id '
+                        f'JOIN library_roots r ON r.id=l.root_id WHERE r.enabled=1 AND m.item_id IN ({marks})',
+                        [r['id'] for r in rows])}
+                root_cache={}
+                items=[]
+                for raw in rows:
+                    row=dict(raw)
+                    batch_id=row.pop('batch_id');revision=row.pop('source_revision')
+                    producer=json.loads(row.pop('producer_json'));evidence=json.loads(row.pop('evidence_json'))
+                    item=catalog.item(row)
+                    try:
+                        source=service.previews._read(item['id'],operation='tag_source',
+                            row=locations.get(item['id']),row_loaded=True,root_cache=root_cache)
+                        state='current' if source['revision']==revision else 'stale'
+                    except ReaderChanged:state='stale'
+                    except PreviewBusyError:state='unverified'
+                    except (PreviewUnavailable,OSError):state='unavailable'
+                    item['proposal_match']={'batch_id':batch_id,'source_revision':revision,'source_state':state,
+                                            'state':'pending','tags':tags_by_batch[batch_id],'producer':producer,'evidence':evidence}
+                    items.append(item)
+                return {'total':total,'page':number,'limit':60,'search_mode':'pending-proposals','items':items}
+
+            if result_sink is None:
+                return render(db.execute(select+' LIMIT 60 OFFSET ?',values+[page*60]).fetchall(),page)
+            cursor=db.execute(select,values)
+        next_page=0
+        def read_page(number):
+            nonlocal next_page
+            if type(number) is not int or number!=next_page:
+                raise ValueError('Result cursor must be consumed sequentially')
+            next_page+=1
+            with catalog._guard:
+                return render(cursor.fetchmany(60),number)
+        try:
+            return result_sink(read_page)
+        finally:
+            cursor.close()

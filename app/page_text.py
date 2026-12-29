@@ -13,7 +13,7 @@ import time
 
 from ai_process import AIUnavailable
 from ai_search import AIBusy
-from library_index import TYPES, _excluded
+from production import _exclude_matcher
 from media_filters import QUERY_KINDS,kind_clause,parse_kinds,tag_clause
 from page_index import identifier, token
 from previews import ReaderChanged
@@ -208,7 +208,8 @@ class PageTextIndex:
                     'source_state': self.pages.state(item_id, head['source_revision']),
                     'total': total, 'offset': offset, 'limit': limit, 'pages': pages}
 
-    def search(self, query, *, kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None):
+    def search(self, query, *, kind='', view='all', page=0, root_ids=None, shelf=None, model=None, shelf_ids=None, tag=None,
+               result_sink=None, cancelled=None):
         if type(query) is not str or not 1 <= len(query) <= 300:
             raise ValueError('Invalid text query')
         terms = split_terms(query)
@@ -232,24 +233,27 @@ class PageTextIndex:
         if model is not None and (type(model) is not str or not 1 <= len(model) <= 256):
             raise ValueError('Invalid model')
         tag_where, tag_values = tag_clause(tag)
-        with self.catalog._guard:
-            with self.catalog.connect() as db:
+        with self.catalog.connect() as db:
+            if cancelled is not None:
+                db.set_progress_handler(lambda: int(cancelled()), 1000)
+            with self.catalog._guard:
                 # Apply current root rules even before the next scan. Historical
                 # text must not bring an excluded or unregistered item back.
-                rules = {row['id']: tuple(json.loads(row['excludes_json'])) for row in
-                         db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1')}
-                db.create_function('aredoko_page_visible', 2,
-                    lambda root, relative: root in rules and not _excluded(relative, rules[root]),
-                    deterministic=True)
-                where = ["l.status='present'", 'aredoko_page_visible(l.root_id,l.relative_path)']
+                rules = dict(db.execute('SELECT id,excludes_json FROM library_roots WHERE enabled=1'))
+                where = ["l.status='present'", 'l.root_id IN (SELECT id FROM library_roots WHERE enabled=1)']
                 values = []
                 if root_ids is not None:
                     placeholders = ','.join('?' for _ in root_ids)
-                    active = db.execute(f'SELECT count(*) FROM library_roots WHERE enabled=1 AND id IN ({placeholders})', root_ids).fetchone()[0]
-                    if active != len(root_ids):
+                    if any(root not in rules for root in root_ids):
                         raise ValueError('Unknown registered root')
                     where.append(f'l.root_id IN ({placeholders})')
                     values.extend(root_ids)
+                matchers = {rid: _exclude_matcher(json.loads(rules[rid]))
+                            for rid in (root_ids or rules) if rules[rid] != '[]'}
+                if matchers:
+                    db.create_function('aredoko_page_visible', 2,
+                        lambda root, path: not (matchers.get(root) and matchers[root](path)), deterministic=True)
+                    where.append('aredoko_page_visible(l.root_id,l.relative_path)')
                 clauses,parameters=kind_clause(kind);where.extend(clauses);values.extend(parameters)
                 where.extend({'all': [], 'favorites': ['i.favorite=1'], 'unreviewed': ['i.reviewed=0'], 'shelf': ["i.shelf<>''"]}[view])
                 shelf_where,shelf_values=shelf_clause(shelf,shelf_ids)
@@ -266,18 +270,42 @@ class PageTextIndex:
                     'JOIN page_entries e ON e.snapshot_id=t.snapshot_id AND e.page_id=t.page_id '
                     'WHERE ' + ' AND '.join(where))
                 total = db.execute('SELECT count(DISTINCT i.id)' + clause, values).fetchone()[0]
-                rows = db.execute('SELECT ' + self.catalog.FIELDS + ',s.source_revision,count(*) AS matching_pages' +
-                    clause + ' GROUP BY i.id ORDER BY i.id LIMIT 20 OFFSET ?', values + [page * 20]).fetchall()
-                items = []
-                for raw in rows:
-                    row = dict(raw)
-                    revision = row.pop('source_revision')
-                    count = row.pop('matching_pages')
-                    item = self.catalog.item(row)
-                    evidence = db.execute('SELECT e.page_id,e.page,t.text,t.producer_json' + clause +
-                        ' AND i.id=? ORDER BY e.page LIMIT 3', values + [item['id']]).fetchall()
-                    item['page_text_match'] = {'source_revision': revision, 'source_state': self.pages.state(item['id'], revision),
-                        'matching_pages': count, 'pages': [{'page_id': r['page_id'], 'page': r['page'],
-                            'excerpt': r['text'][:240], 'producer': json.loads(r['producer_json'])} for r in evidence]}
-                    items.append(item)
-            return {'search_mode': 'page-text', 'total': total, 'page': page, 'limit': 20, 'items': items}
+                select = ('SELECT ' + self.catalog.FIELDS + ',s.source_revision,count(*) AS matching_pages' +
+                          clause + ' GROUP BY i.id ORDER BY i.id')
+
+                def render(rows, number):
+                    revisions = {r['id']: r['source_revision'] for r in rows}
+                    evidence = {item: [] for item in revisions}
+                    if rows:
+                        marks = ','.join('?' for _ in rows)
+                        sql = ('SELECT * FROM (SELECT i.id AS item_id,e.page_id,e.page,substr(t.text,1,240) AS excerpt,'
+                               't.producer_json,row_number() OVER (PARTITION BY i.id ORDER BY e.page) AS pos' +
+                               clause + f' AND i.id IN ({marks})) WHERE pos<=3 ORDER BY item_id,page')
+                        for r in db.execute(sql, [*values, *revisions]):
+                            evidence[r['item_id']].append({'page_id': r['page_id'], 'page': r['page'],
+                                'excerpt': r['excerpt'], 'producer': json.loads(r['producer_json'])})
+                    states = self.pages.states(revisions) if len(rows)>1 else {
+                        item: self.pages.state(item, rev) for item, rev in revisions.items()}
+                    items = []
+                    for raw in rows:
+                        row = dict(raw)
+                        match = {'source_revision': row.pop('source_revision'), 'source_state': states[row['id']],
+                                 'matching_pages': row.pop('matching_pages'), 'pages': evidence[row['id']]}
+                        items.append({**self.catalog.item(row), 'page_text_match': match})
+                    return {'search_mode': 'page-text', 'total': total, 'page': number, 'limit': 20, 'items': items}
+
+                if result_sink is None:
+                    return render(db.execute(select + ' LIMIT 20 OFFSET ?', [*values, page*20]).fetchall(), page)
+                cursor = db.execute(select, values)
+            next_page = 0
+            def read_page(number):
+                nonlocal next_page
+                if type(number) is not int or number != next_page:
+                    raise ValueError('Result cursor must be consumed sequentially')
+                next_page += 1
+                with self.catalog._guard:
+                    return render(cursor.fetchmany(20), number)
+            try:
+                return result_sink(read_page)
+            finally:
+                cursor.close()

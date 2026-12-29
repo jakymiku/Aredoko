@@ -64,7 +64,7 @@ class StreamingSearchTests(unittest.TestCase):
                     batch_sizes.append(len(rows));return score(rows,*args,**kwargs)
                 calls=len(self.encoder.calls)
                 with patch.object(ScoreSpool,'finalize',finalized),patch.object(self.ai.store,'scores_with_content',side_effect=scored):
-                    result=self.ai.search('boundary',source=source,ranking=policy,limit=120)
+                    result=self.ai.search('vector-only-probe',source=source,ranking=policy,limit=120)
                 self.assertEqual(exact(captured),exact(oracle))
                 self.assertEqual(batch_sizes,[256,256,256,1])
                 self.assertEqual(len(self.encoder.calls)-calls,1)

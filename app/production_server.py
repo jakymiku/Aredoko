@@ -240,8 +240,8 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
             return audio.similar_video_audio(page=0,limit=120,**values,cancelled=cancelled,result_sink=consume)
         if mode in ('page-text','pending-proposals','pending-proposals-semantic'):
             require(('query','kind','view','root_ids','shelf','shelf_ids','model','tag'))
-            if mode=='page-text':return consume(lambda page:page_text.search(page=page,**values))
-            if mode=='pending-proposals':return consume(lambda page:search_candidates(suggestions,page=page,**values))
+            if mode=='page-text':return page_text.search(**values,result_sink=consume,cancelled=cancelled)
+            if mode=='pending-proposals':return search_candidates(suggestions,**values,result_sink=consume,cancelled=cancelled)
             return semantic_candidates(suggestions,ai,page=0,**values,cancelled=cancelled,result_sink=consume)
         raise ValueError('Invalid result search mode')
     image_stamp=IndexStamp(ai) if isinstance(ai,AISearch) else None
@@ -1102,12 +1102,13 @@ def production_handler(catalog,token,ai=None,intent=None,profiles=None,tagger=No
                     if operation=='start':return self.send(200,ai.continuation.start(body['plan_id'],scope,body['profile']))
                     return self.send(200,ai.continuation.resume(body['job_id'],scope,body['profile']))
                 if self.path=='/api/library/ai/index':
-                    if 'scope' in body:
-                        return self.send(200,ai.start(body.get('limit',MAX_ITEMS),scope=validate_scope(body['scope'])))
-                    return self.send(200,ai.start(body.get('limit',MAX_ITEMS)))
+                    if set(body)-{'limit','scope','retry_skipped_reason'}:raise ValueError('Invalid index fields')
+                    if 'scope' in body:body['scope']=validate_scope(body['scope'])
+                    return self.send(200,ai.start(body.pop('limit',MAX_ITEMS),**body))
                 if self.path=='/api/library/ai/skipped/clear':
-                    if set(body)-{'reason_code'}:raise ValueError('Invalid skip clear fields')
-                    return self.send(200,ai.clear_skipped(reason=body.get('reason_code','')))
+                    if set(body)-{'reason_code','scope_kind','scope'}:raise ValueError('Invalid skip clear fields')
+                    if 'scope' in body:body['scope']=validate_scope(body['scope'])
+                    return self.send(200,ai.clear_skipped(reason=body.pop('reason_code',''),**body))
                 if self.path=='/api/library/logs/config':
                     if set(body)!={'max_log_mb'}:raise ValueError('Invalid log config fields')
                     saved_cfg=save_log_config(effective_log_config_dir,body['max_log_mb'])

@@ -57,6 +57,18 @@ public sealed class MediaRow
     public string? AudioMatchSource { get; set; }
     public int LiteralHits { get; set; }
     public int LiteralWords { get; set; }
+    public string[] MatchedModalities { get; set; } = [];
+    public string ModalitySummary => MatchedModalities.Length == 0 ? "" : string.Join(AppText.L("・", " / "), MatchedModalities.Select(m => m switch
+    {
+        "name_tag" => AppText.L("名前・タグ", "Name/Tag"),
+        "related_term" => AppText.L("関連語", "Related term"),
+        "text_meaning" => AppText.L("言葉の意味", "Text meaning"),
+        "visual" => AppText.L("見た目", "Visual"),
+        "page" => AppText.L("内部ページ", "Inner page"),
+        "video" => AppText.L("動画", "Video"),
+        "audio" => AppText.L("音声", "Audio"),
+        _ => ""
+    }).Where(s => s.Length > 0));
     private static string FormatVideoTimestamp(int ms)
     {
         var sec = Math.Max(0, ms / 1000);
@@ -86,7 +98,7 @@ public sealed class MediaRow
                                        : AppText.L("起点の画像・表紙に似た候補", "Similar to source image / cover"))
            : VideoMatchMs is int vms ? AppText.L($"動画フレーム一致（{FormatVideoTimestamp(vms)}）", $"Video frame match ({FormatVideoTimestamp(vms)})") + (LiteralWords>0 ? AppText.L($" · 文字一致{LiteralHits}/{LiteralWords}語", $" · Text match {LiteralHits}/{LiteralWords}") : "")
            : AudioMatchMs is int ams ? (AudioMatchSource=="direct-audio"?AppText.L($"音声の内容一致（{FormatVideoTimestamp(ams)}）", $"Audio content match ({FormatVideoTimestamp(ams)})"):AudioMatchSnippet?.StartsWith("音響特徴") == true ? AppText.L($"音響特徴一致（{FormatVideoTimestamp(ams)} · 「{AudioMatchSnippet}」）", $"Acoustic match ({FormatVideoTimestamp(ams)} · \"{AppText.TranslateBackend(AudioMatchSnippet)}\")") : AppText.L($"音声発話一致（{FormatVideoTimestamp(ams)}{(string.IsNullOrEmpty(AudioMatchSnippet) ? "" : $" · 「{AudioMatchSnippet}」")}）", $"Spoken audio match ({FormatVideoTimestamp(ams)}{(string.IsNullOrEmpty(AudioMatchSnippet) ? "" : $" · \"{AudioMatchSnippet}\"")})")) + (LiteralWords>0 ? AppText.L($" · 文字一致{LiteralHits}/{LiteralWords}語", $" · Text match {LiteralHits}/{LiteralWords}") : "")
-           : LiteralWords>0 ? (LiteralHits==LiteralWords ? AppText.L("名前・タグで全語一致", "All words matched in name/tags") : AppText.L($"文字一致{LiteralHits}/{LiteralWords}語 · AI候補", $"Text match {LiteralHits}/{LiteralWords} · AI candidate")) : AppText.L("AI類似候補", "AI similarity match"))
+           : LiteralWords>0 ? (LiteralHits==LiteralWords ? (MatchedModalities.Contains("related_term") ? AppText.L("名前・タグ・関連語で全語一致", "All words matched (name/tags/related)") : AppText.L("名前・タグで全語一致", "All words matched in name/tags")) : (MatchedModalities.Contains("related_term") ? AppText.L($"文字・関連語一致{LiteralHits}/{LiteralWords}語 · AI候補", $"Text/related match {LiteralHits}/{LiteralWords} · AI candidate") : AppText.L($"文字一致{LiteralHits}/{LiteralWords}語 · AI候補", $"Text match {LiteralHits}/{LiteralWords} · AI candidate"))) : AppText.L("AI類似候補", "AI similarity match"))
           + (ScoreKind=="cosine" ? AppText.L($"\n類似度 {score:F3}", $"\nSimilarity {score:F3}") : ScoreKind=="reciprocal-rank" ? AppText.L($"\n一致率 {score:F4}", $"\nMatch score {score:F4}") : "")
         : "";
     public string MatchLabel => Match switch { "related" => AppText.L("関連語の候補 · ", "Related term · "), "partial" => AppText.L("一部の語のみ一致 · ", "Partial match · "), _ => "" };
@@ -162,6 +174,7 @@ public sealed class SearchResponse
     public bool SearchComplete { get; set; }
     public int? SearchCandidateTotal { get; set; }
     public int? IndexedTotal { get; set; }
+    public int HybridLiteralTotal { get; set; }
     public List<MediaRow> Items { get; set; } = [];
     public List<SearchExpansion> Expansions { get; set; } = [];
     // Set when no item had every word and the server fell back to items with all but one.
@@ -201,9 +214,15 @@ public static class Protocol
             {
                 var candidates=root.GetProperty("search_candidate_total").GetInt32();
                 var indexed=root.GetProperty("indexed_total").GetInt32();
-                if(candidates<0||indexed<0||indexed>candidates||result.Total<0||result.Total>indexed)
+                var hybridLiteral=0;
+                if(root.TryGetProperty("hybrid_literal_total",out var hlt))
+                {
+                    if(hlt.ValueKind!=JsonValueKind.Number||!hlt.TryGetInt32(out hybridLiteral)||hybridLiteral<0)
+                        throw new InvalidDataException(AppText.L("検索対象の件数が無効です。", "Invalid search candidate count."));
+                }
+                if(candidates<0||indexed<0||indexed>candidates||hybridLiteral>candidates-indexed||result.Total<0||result.Total>indexed+hybridLiteral)
                     throw new InvalidDataException(AppText.L("検索対象の件数が無効です。", "Invalid search candidate count."));
-                result.SearchCandidateTotal=candidates;result.IndexedTotal=indexed;
+                result.SearchCandidateTotal=candidates;result.IndexedTotal=indexed;result.HybridLiteralTotal=hybridLiteral;
                 result.CoverageLimit=null; // Legacy coverage_limit describes index jobs, not search truncation.
             }
         }
@@ -296,6 +315,7 @@ public static class Protocol
         SemanticScore = row.TryGetProperty("semantic_score",out var score) && score.ValueKind==JsonValueKind.Number && score.TryGetDouble(out var value) && double.IsFinite(value) ? value : null,
         LiteralHits = row.TryGetProperty("literal_hits",out var hits) && hits.TryGetInt32(out var count) ? count : 0,
         LiteralWords = row.TryGetProperty("literal_words",out var words) && words.TryGetInt32(out var total) ? total : 0,
+        MatchedModalities = ReadMatchedModalities(row),
         Match = row.TryGetProperty("match", out var match) && match.ValueKind == JsonValueKind.String ? match.GetString() ?? "" : "",
         AIPage = AIPageMatch.Read(row),
         Evidence = ReadEvidence(row)
@@ -328,6 +348,20 @@ public static class Protocol
                 throw new InvalidDataException(AppText.L("動画の一致区間が無効です。検索をやり直してください。", "Invalid video match interval. Please search again."));
         }
         return result;
+    }
+
+    private static string[] ReadMatchedModalities(JsonElement row)
+    {
+        if (!row.TryGetProperty("matched_modalities", out var list) || list.ValueKind != JsonValueKind.Array) return [];
+        var items = new List<string>(7);
+        foreach (var entry in list.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String) continue;
+            var token = entry.GetString();
+            if (token is "name_tag" or "related_term" or "text_meaning" or "visual" or "page" or "video" or "audio" && !items.Contains(token))
+                items.Add(token);
+        }
+        return items.ToArray();
     }
 
     private static SearchEvidence? ReadEvidence(JsonElement row)
